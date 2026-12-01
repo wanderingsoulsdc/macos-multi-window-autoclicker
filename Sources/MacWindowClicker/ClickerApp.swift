@@ -8,7 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) { workspace?.shutdown() }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showMainWindow?()
+        if !flag { showMainWindow?() }
         return true
     }
 }
@@ -25,7 +25,7 @@ struct ClickerApp: App {
     }
     var body: some Scene {
         Window("Mac多窗口连点器", id: "main") {
-            MainWindowContent(model: model, delegate: delegate)
+            WorkspaceWindowContent(model: model, delegate: delegate)
         }
         .defaultSize(width: 1180, height: 790)
         .windowResizability(.contentMinSize)
@@ -41,27 +41,57 @@ struct ClickerApp: App {
                 Button("全部停止  ⌃⌘Esc") { model.stopAll(source: "运行菜单") }
             }
         }
+        Window("极简模式", id: "compact") {
+            WorkspaceWindowContent(model: model, delegate: delegate, compact: true)
+        }
+        .windowResizability(.contentSize)
+        .commandsRemoved()
+        Settings {
+            AppSettingsView(model: model)
+        }
     }
 }
 
-private struct MainWindowContent: View {
+private struct WorkspaceWindowContent: View {
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismissWindow) private var dismissWindow
+    @Environment(\.openSettings) private var openSettings
     @ObservedObject var model: WorkspaceModel
     let delegate: AppDelegate
+    var compact = false
 
     var body: some View {
-        MainView(model: model, engine: model.engine)
-            .id(model.selectedSessionID)
-            .frame(minWidth: 1050, minHeight: 700)
-            .tint(Color(red: 0.05, green: 0.49, blue: 0.48))
-            .onAppear {
-                delegate.workspace = model
-                // SwiftUI recreates a closed scene by ID. The app-owned model
-                // and click engine keep running while there is no window.
-                let open = openWindow
-                let show = { open(id: "main"); NSApp.activate() }
-                model.onShowMainWindow = show
-                delegate.showMainWindow = show
+        Group {
+            if compact {
+                CompactWindowView(model: model, engine: model.engine, onExpand: showMain)
+            } else {
+                MainView(model: model, engine: model.engine) {
+                    model.cancelDragPlacement()
+                    openWindow(id: "compact")
+                    dismissWindow(id: "main")
+                }
+                .id(model.selectedSessionID)
+                .frame(minWidth: 1050, minHeight: 700)
             }
+        }
+        .tint(Color(red: 0.05, green: 0.49, blue: 0.48))
+        .onAppear {
+            delegate.workspace = model
+            let show = showMain
+            model.onShowMainWindow = show
+            delegate.showMainWindow = show
+            let settings = openSettings
+            model.onShowSettings = { NSApp.activate(); settings() }
+        }
+    }
+
+    private var showMain: () -> Void {
+        let open = openWindow
+        let dismiss = dismissWindow
+        return {
+            NSApp.activate()
+            open(id: "main")
+            dismiss(id: "compact")
+        }
     }
 }

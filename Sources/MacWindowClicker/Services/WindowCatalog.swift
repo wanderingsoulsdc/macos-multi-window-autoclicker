@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import ClickerCore
+import Darwin
 
 struct WindowTarget: Identifiable, Equatable {
     let id: CGWindowID
@@ -9,27 +10,64 @@ struct WindowTarget: Identifiable, Equatable {
     let title: String
     let bundleID: String?
     let launchDate: Date?
+    let processStart: ProcessStart?
     let frame: CGRect
     var label: String { title.isEmpty ? "窗口 \(id)" : title }
     var hint: TargetHint { TargetHint(owner: owner, title: label, bundleID: bundleID) }
+
+    func isSameWindow(as other: WindowTarget) -> Bool {
+        guard id == other.id, pid == other.pid else { return false }
+        if let processStart, let otherStart = other.processStart { return processStart == otherStart }
+        return launchDate != nil && launchDate == other.launchDate
+    }
+}
+
+struct ProcessStart: Equatable {
+    let seconds: UInt64
+    let microseconds: UInt64
+}
+
+private enum WindowOwnerStatus {
+    case running(ProcessStart), ended, unavailable
+
+    var start: ProcessStart? {
+        if case .running(let start) = self { return start }
+        return nil
+    }
+
+    static func read(_ pid: pid_t) -> WindowOwnerStatus {
+        guard pid > 0 else { return .unavailable }
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        if proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size {
+            if info.pbi_status == SZOMB { return .ended }
+            if info.pbi_start_tvsec > 0 {
+                return .running(ProcessStart(seconds: info.pbi_start_tvsec, microseconds: info.pbi_start_tvusec))
+            }
+        }
+        if kill(pid, 0) == -1 && errno == ESRCH { return .ended }
+        return .unavailable
+    }
 }
 
 enum WindowLookupError: LocalizedError {
     case applicationEnded, applicationChanged, applicationHidden
+    case applicationUnavailable
     case unavailable, missing(CGWindowID), offScreen(CGWindowID), invalidWindow(CGWindowID)
 
     var canRetry: Bool {
         switch self {
-        case .unavailable, .missing, .offScreen, .invalidWindow: return true
+        case .applicationUnavailable, .unavailable, .missing, .offScreen, .invalidWindow: return true
         case .applicationEnded, .applicationChanged, .applicationHidden: return false
         }
     }
 
     var errorDescription: String? {
         switch self {
-        case .applicationEnded: return "目标应用已退出。"
+        case .applicationEnded: return "原窗口所属进程已结束，请重新选择窗口。"
         case .applicationChanged: return "目标应用进程已更换，请重新选择窗口。"
         case .applicationHidden: return "macOS 报告目标应用处于隐藏状态。"
+        case .applicationUnavailable: return "暂时无法确认原窗口所属进程的状态，请刷新窗口列表。"
         case .unavailable: return "macOS 暂时未返回窗口状态。"
         case .missing(let id): return "找不到原目标窗口（编号 \(id)）。窗口可能已关闭或重新创建，请重新选择。"
         case .offScreen(let id): return "macOS 未确认目标窗口（编号 \(id)）在当前屏幕上。"
@@ -42,6 +80,7 @@ enum WindowCatalog {
     static func list(includeOwn: Bool = false, includeTitles: Bool = false) -> [WindowTarget] {
         guard let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return [] }
         var titles: [pid_t: [(CGRect, String)]] = [:]
+        var owners: [pid_t: WindowOwnerStatus] = [:]
         return rows.compactMap { row in
             guard let id = row[kCGWindowNumber as String] as? UInt32,
                   let pid = row[kCGWindowOwnerPID as String] as? Int32,
@@ -51,6 +90,8 @@ enum WindowCatalog {
                   let frame = CGRect(dictionaryRepresentation: dict as CFDictionary), frame.width >= 60, frame.height >= 40,
                   (row[kCGWindowAlpha as String] as? Double ?? 1) > 0 else { return nil }
             let app = NSRunningApplication(processIdentifier: pid)
+            let owner = owners[pid] ?? WindowOwnerStatus.read(pid)
+            owners[pid] = owner
             var title = row[kCGWindowName as String] as? String ?? ""
             if includeTitles && title.isEmpty && AXIsProcessTrusted() {
                 if titles[pid] == nil { titles[pid] = accessibleTitles(pid: pid) }
@@ -63,7 +104,8 @@ enum WindowCatalog {
             return WindowTarget(id: id, pid: pid,
                                 owner: row[kCGWindowOwnerName as String] as? String ?? app?.localizedName ?? "应用",
                                 title: title,
-                                bundleID: app?.bundleIdentifier, launchDate: app?.launchDate, frame: frame)
+                                bundleID: app?.bundleIdentifier, launchDate: app?.launchDate,
+                                processStart: owner.start, frame: frame)
         }
     }
 
@@ -88,18 +130,14 @@ enum WindowCatalog {
         }
     }
 
-    static func resolve(_ target: WindowTarget) throws -> WindowTarget {
-        try resolve(target, confirmInScreenList: true)
-    }
-
-    private static func resolve(_ target: WindowTarget, confirmInScreenList: Bool) throws -> WindowTarget {
-        guard let app = NSRunningApplication(processIdentifier: target.pid), !app.isTerminated else {
-            throw WindowLookupError.applicationEnded
-        }
-        guard app.bundleIdentifier == target.bundleID, app.launchDate == target.launchDate else {
-            throw WindowLookupError.applicationChanged
-        }
-        guard !app.isHidden else { throw WindowLookupError.applicationHidden }
+    static func resolve(
+        _ target: WindowTarget,
+        confirmInScreenList: Bool = true,
+        runningApplication: (pid_t) -> NSRunningApplication? = NSRunningApplication.init(processIdentifier:)
+    ) throws -> WindowTarget {
+        let app = runningApplication(target.pid)
+        try confirmOwner(of: target, app: app)
+        if let app, !app.isTerminated, app.isHidden { throw WindowLookupError.applicationHidden }
         guard let rows = CGWindowListCopyWindowInfo(.optionIncludingWindow, target.id) as? [[String: Any]] else {
             throw WindowLookupError.unavailable
         }
@@ -128,7 +166,30 @@ enum WindowCatalog {
             throw WindowLookupError.invalidWindow(target.id)
         }
         return WindowTarget(id: target.id, pid: target.pid, owner: target.owner, title: target.title,
-                            bundleID: target.bundleID, launchDate: target.launchDate, frame: frame)
+                            bundleID: target.bundleID, launchDate: target.launchDate,
+                            processStart: target.processStart, frame: frame)
+    }
+
+    private static func confirmOwner(of target: WindowTarget, app: NSRunningApplication?) throws {
+        // The window server can still report a valid window while AppKit lacks an app record.
+        switch WindowOwnerStatus.read(target.pid) {
+        case .ended:
+            throw WindowLookupError.applicationEnded
+        case .running(let start):
+            if let expected = target.processStart {
+                guard start == expected else { throw WindowLookupError.applicationChanged }
+                return
+            }
+        case .unavailable:
+            break
+        }
+        guard let app, !app.isTerminated, let expected = target.launchDate, let launchDate = app.launchDate else {
+            throw WindowLookupError.applicationUnavailable
+        }
+        guard launchDate == expected else { throw WindowLookupError.applicationChanged }
+        if let bundleID = target.bundleID, let currentID = app.bundleIdentifier, currentID != bundleID {
+            throw WindowLookupError.applicationChanged
+        }
     }
 
     static var displayFrames: [CGRect] {

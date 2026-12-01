@@ -10,10 +10,13 @@ final class RunNotifications: NSObject, ObservableObject, UNUserNotificationCent
     static let shared = RunNotifications()
     @Published private(set) var access: Access = .checking
     @Published private(set) var requesting = false
+    @Published var playsEndSound = UserDefaults.standard.object(forKey: "playsTaskEndSound") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(playsEndSound, forKey: "playsTaskEndSound") }
+    }
     private let center = UNUserNotificationCenter.current()
     private let logger = Logger(subsystem: "local.macwindowclicker.app", category: "RunNotifications")
-    private let soundURL = Bundle.main.url(forResource: "MultiClick-TaskEnd", withExtension: "wav")
-    private lazy var previewSound = soundURL.flatMap { NSSound(contentsOf: $0, byReference: true) }
+    private lazy var endSound = Bundle.main.url(forResource: "MultiClick-TaskEnd", withExtension: "wav")
+        .flatMap { NSSound(contentsOf: $0, byReference: true) }
 
     private override init() {
         super.init()
@@ -22,23 +25,30 @@ final class RunNotifications: NSObject, ObservableObject, UNUserNotificationCent
 
     func refresh() async { updateAccess(from: await center.notificationSettings()) }
 
-    var canPreviewSound: Bool { previewSound != nil }
+    var canPreviewSound: Bool { endSound != nil }
 
     func playSoundPreview() {
-        previewSound?.stop()
-        previewSound?.play()
+        endSound?.stop()
+        endSound?.play()
     }
 
     func requestAccess() async {
         guard !requesting else { return }
         requesting = true
         defer { requesting = false }
-        do { _ = try await center.requestAuthorization(options: [.alert, .sound]) }
+        do { _ = try await center.requestAuthorization(options: [.alert]) }
         catch { logger.error("Could not request notification permission.") }
         await refresh()
     }
 
     func post(_ end: RunEnd, targetName: String, sessionID: UUID) {
+        if playsEndSound, let endSound, !endSound.isPlaying {
+            if endSound.play() {
+                logger.notice("Task-end chime started.")
+            } else {
+                logger.error("Could not play the task-end chime.")
+            }
+        }
         Task { @MainActor in
             let settings = await center.notificationSettings()
             updateAccess(from: settings)
@@ -49,11 +59,6 @@ final class RunNotifications: NSObject, ObservableObject, UNUserNotificationCent
             content.subtitle = targetName
             content.body = "已发送 \(end.sent) 次操作。" + (end.reason.map { "\n\($0)" } ?? "")
             content.threadIdentifier = sessionID.uuidString
-            if settings.soundSetting == .enabled {
-                content.sound = soundURL.map {
-                    UNNotificationSound(named: UNNotificationSoundName(rawValue: $0.lastPathComponent))
-                } ?? .default
-            }
             let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
             do { try await center.add(request) }
             catch { logger.error("Could not submit a task-end notification.") }
@@ -73,6 +78,6 @@ final class RunNotifications: NSObject, ObservableObject, UNUserNotificationCent
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                             withCompletionHandler completion: @escaping (UNNotificationPresentationOptions) -> Void) {
-        completion([.banner, .list, .sound])
+        completion([.banner, .list])
     }
 }

@@ -51,6 +51,17 @@ final class RunEngine: ObservableObject {
     private var resumeState: RunState = .running
     var backgroundAvailable: Bool { emitter.backgroundAvailable }
     var statusTitle: String { state == .paused && dragging ? "本次拖动结束后暂停" : state.title }
+    var countdownText: String? {
+        guard state == .countdown || (state == .paused && countdown > 0) else { return nil }
+        let seconds = Int(ceil(countdown))
+        if seconds < 60 { return "\(seconds) 秒" }
+        return String(format: "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
+    }
+    var sentSummary: String {
+        let count = sent.formatted()
+        if let total { return "已发送 \(count) / \(total.formatted()) 次" }
+        return "已发送 \(count) 次"
+    }
 
     init(history: RunHistory? = nil) {
         self.history = history

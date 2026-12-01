@@ -73,6 +73,25 @@ final class IntegrationController: NSObject, NSApplicationDelegate {
     var drags: [[String: Any]] { json(targetURL)["drags"] as? [[String: Any]] ?? [] }
     var lastEventType: UInt? { (json(targetURL)["rawEvents"] as? [[String: Any]])?.last?["type"] as? UInt }
 
+    func checkOwnerResolution(target: WindowTarget) throws {
+        guard let start = target.processStart else { throw PlanError.message("无法读取测试进程的启动时间。") }
+        let resolved = try WindowCatalog.resolve(target, runningApplication: { _ in nil })
+        try require(resolved.isSameWindow(as: target), "AppKit 未返回应用时，仍能确认同一进程和原窗口")
+
+        let stale = WindowTarget(id: target.id, pid: target.pid, owner: target.owner, title: target.title,
+                                 bundleID: target.bundleID, launchDate: target.launchDate,
+                                 processStart: ProcessStart(seconds: start.seconds - 1, microseconds: start.microseconds),
+                                 frame: target.frame)
+        let rejected: Bool
+        do {
+            _ = try WindowCatalog.resolve(stale)
+            rejected = false
+        } catch WindowLookupError.applicationChanged {
+            rejected = true
+        }
+        try require(rejected && !stale.isSameWindow(as: target), "进程号和窗口号相同但进程启动时间不同，拒绝原任务")
+    }
+
     func checkWindowAvailability(target: WindowTarget) async throws {
         var plan = ClickPlan()
         plan.windowCoordinates = true
@@ -210,6 +229,7 @@ final class IntegrationController: NSObject, NSApplicationDelegate {
         do {
             try require(AXIsProcessTrusted() && CGPreflightPostEventAccess(), "验证工具权限已就绪")
             var target = try await spawn()
+            try checkOwnerResolution(target: target)
             let beforeCursor = CGEvent(source: nil)?.location
             let beforeFront = NSWorkspace.shared.frontmostApplication?.processIdentifier
             var plan = ClickPlan(); plan.windowCoordinates = true; plan.mode = .background; plan.startDelay = 0; plan.rounds = 2
@@ -314,6 +334,18 @@ final class IntegrationController: NSObject, NSApplicationDelegate {
             // stopping on that size change is also the required safe outcome.
             try require(engine.state == .failed && engine.sent == 1 &&
                         ["关闭", "大小", "当前屏幕"].contains(where: { engine.detail.contains($0) }), "窗口关闭或进入关闭动画后停止")
+
+            target = try await spawn()
+            var finalPoint = try point("standardButton", target: target)
+            finalPoint.interval = 0.4
+            plan.points = [finalPoint]
+            engine.start(plan: plan, target: target)
+            try await wait { engine.sent == 1 }
+            process?.terminate()
+            try await wait { !engine.state.busy }
+            try require(engine.state == .failed && engine.sent == 1 && engine.detail.contains("进程已结束"),
+                        "窗口所属进程真正结束时停止，且不多发送一次")
+
             save(["status": "passed", "checks": checks, "observations": observations], to: reportURL)
             label.stringValue = "正式版核心集成测试全部通过。\n结果：Validation/results/production-integration.json"
         } catch {

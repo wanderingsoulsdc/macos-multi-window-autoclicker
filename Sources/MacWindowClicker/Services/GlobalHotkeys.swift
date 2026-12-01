@@ -46,6 +46,7 @@ final class GlobalHotkeys {
 final class MenuBarControl: NSObject {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     var onShow: (() -> Void)?
+    var onSettings: (() -> Void)?
     var onPause: (() -> Void)?
     var onStop: (() -> Void)?
     override init() {
@@ -53,7 +54,8 @@ final class MenuBarControl: NSObject {
         item.button?.image = NSImage(systemSymbolName: "cursorarrow.click", accessibilityDescription: "Mac多窗口连点器")
         item.button?.toolTip = "Mac多窗口连点器 · 关闭窗口后继续运行 · 右键菜单可退出"
         let menu = NSMenu()
-        for (title, selector) in [("打开Mac多窗口连点器", #selector(show)), ("全部暂停 / 继续", #selector(pause)), ("全部停止  ⌃⌘Esc", #selector(stop))] {
+        for (title, selector) in [("打开Mac多窗口连点器", #selector(show)), ("设置…", #selector(settings)),
+                                  ("全部暂停 / 继续", #selector(pause)), ("全部停止  ⌃⌘Esc", #selector(stop))] {
             let menuItem = NSMenuItem(title: title, action: selector, keyEquivalent: "")
             menuItem.target = self; menu.addItem(menuItem)
         }
@@ -64,6 +66,7 @@ final class MenuBarControl: NSObject {
         item.menu = menu
     }
     @objc private func show() { onShow?() }
+    @objc private func settings() { onSettings?() }
     @objc private func pause() { onPause?() }
     @objc private func stop() { onStop?() }
     @objc private func quit() { NSApp.terminate(nil) }

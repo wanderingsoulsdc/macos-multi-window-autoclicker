@@ -5,6 +5,7 @@ import ClickerCore
 struct MainView: View {
     @ObservedObject var model: WorkspaceModel
     @ObservedObject var engine: RunEngine
+    let onCompact: () -> Void
     @AppStorage("workspace.arrangement") private var arrangementRaw = WorkspaceArrangement.stacked.rawValue
     @AppStorage("workspace.stackedProportion") private var stackedProportion = 0.62
     @AppStorage("workspace.sideProportion") private var sideProportion = 0.56
@@ -56,6 +57,8 @@ struct MainView: View {
             Button("新建标签", systemImage: "plus") { model.newPlan() }
             Button("导入", systemImage: "square.and.arrow.down") { model.importPlan() }
             Button("导出", systemImage: "square.and.arrow.up") { model.exportPlan() }
+            Button("极简模式", systemImage: "macwindow", action: onCompact)
+            SettingsLink { Label("设置", systemImage: "gearshape") }
         }
         .buttonStyle(.borderless).padding(.horizontal, 22).padding(.vertical, 14)
     }
@@ -298,7 +301,6 @@ struct MainView: View {
                     launchSettings
                     Text("每轮依次执行所有已启用的步骤。").font(.system(size: 10)).foregroundStyle(.secondary)
                 }.textFieldStyle(.roundedBorder).disabled(!model.canEdit)
-                RunNotificationSettings(canRequest: model.busyCount == 0)
                 Divider()
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
@@ -307,8 +309,7 @@ struct MainView: View {
                         Text(model.accessibility && model.eventAccess ? "操作权限已就绪" : "需要辅助功能权限").font(.caption.weight(.medium))
                     }
                     if !model.accessibility || !model.eventAccess {
-                        Button("开启辅助功能权限") { model.requestAccess() }.disabled(!model.canEdit)
-                        Text("授权后若仍未就绪，退出并重新打开应用。").font(.system(size: 10)).foregroundStyle(.secondary)
+                        SettingsLink { Text("在设置中检查权限") }
                     }
                     Text("后台模式是否有效，取决于目标软件是否接受这些操作。")
                         .font(.system(size: 10)).foregroundStyle(.secondary).lineSpacing(3)
@@ -355,40 +356,6 @@ struct MainView: View {
     private var suggestedStart: Date {
         let next = Date.now.addingTimeInterval(300)
         return Calendar.current.dateInterval(of: .minute, for: next)?.start ?? next
-    }
-}
-
-private struct RunNotificationSettings: View {
-    @ObservedObject private var notifications = RunNotifications.shared
-    let canRequest: Bool
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            switch notifications.access {
-            case .checking:
-                EmptyView()
-            case .notRequested:
-                Button("开启任务结束通知", systemImage: "bell") {
-                    Task { await notifications.requestAccess() }
-                }.disabled(!canRequest || notifications.requesting)
-            case .banner:
-                Label("任务结束通知已开启", systemImage: "bell.badge")
-            case .quiet:
-                Label("结束通知将显示在通知中心", systemImage: "bell")
-            case .disabled:
-                Label("请在「系统设置 → 通知」中允许本应用通知", systemImage: "bell.slash")
-            }
-            if notifications.canPreviewSound {
-                Button("试听提示音", systemImage: "speaker.wave.2") {
-                    notifications.playSoundPreview()
-                }
-            }
-        }
-        .font(.caption).foregroundStyle(.secondary)
-        .task { await notifications.refresh() }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            Task { await notifications.refresh() }
-        }
     }
 }
 
@@ -541,18 +508,6 @@ private struct PointInspector: View {
 private struct RunBar: View {
     @ObservedObject var model: WorkspaceModel
     @ObservedObject var engine: RunEngine
-    private var countdownText: String {
-        let seconds = Int(ceil(engine.countdown))
-        if seconds < 60 { return "\(seconds) 秒" }
-        return String(format: "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
-    }
-    private var startTitle: String {
-        switch model.plan.startMode {
-        case .immediate: return "开始运行"
-        case .countdown: return "开始倒计时"
-        case .scheduled: return "预约启动"
-        }
-    }
     var body: some View {
         HStack(spacing: 16) {
             ZStack {
@@ -563,21 +518,13 @@ private struct RunBar: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 10) {
                     Text(engine.statusTitle).font(.system(size: 13, weight: .semibold))
-                    if engine.state == .countdown || (engine.state == .paused && engine.countdown > 0) { Text(countdownText).font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
-                    Text("已发送 \(engine.sent)\(engine.total.map { " / \($0)" } ?? "") 次").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    if let countdown = engine.countdownText { Text(countdown).font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
+                    Text(engine.sentSummary).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
                 Text(engine.detail).font(.system(size: 11)).foregroundStyle(engine.state == .failed ? Color.red : .secondary).lineLimit(2)
             }.frame(maxWidth: .infinity, alignment: .leading)
             VStack(alignment: .trailing, spacing: 6) {
-                HStack(spacing: 9) {
-                    if engine.state.busy {
-                        Button(engine.state == .paused ? "继续" : "暂停", systemImage: engine.state == .paused ? "play.fill" : "pause.fill") { engine.togglePause() }.disabled(engine.state == .stopping)
-                        Button(engine.scheduledDate == nil ? "停止" : "取消预约", systemImage: "stop.fill", role: .destructive) { engine.stop() }
-                    } else {
-                        Button(startTitle, systemImage: model.plan.startMode == .scheduled ? "clock" : "play.fill") { model.start() }.buttonStyle(.borderedProminent)
-                            .disabled(model.dragPlacement != nil || model.plan.activePoints.isEmpty || (model.plan.windowCoordinates && model.target == nil))
-                    }
-                }.controlSize(.large)
+                RunControls(model: model, engine: engine).controlSize(.large)
                 Text(model.hotkeys.stopAvailable ? "⌃⌘Esc 全部停止 · ⌃⌘P 全部暂停 / 继续" : "停止快捷键被占用，请重新打开应用")
                     .font(.system(size: 10)).foregroundStyle(model.hotkeys.stopAvailable ? Color.secondary : .red)
             }

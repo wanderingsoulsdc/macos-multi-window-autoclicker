@@ -20,8 +20,8 @@ final class WorkspaceModel: ObservableObject {
     @Published var message: String?
     @Published var refreshing = false
     @Published private(set) var dragPlacement: DragPlacement?
-    @Published var accessibility = AXIsProcessTrusted()
-    @Published var eventAccess = CGPreflightPostEventAccess()
+    @Published private(set) var accessibility = AXIsProcessTrusted()
+    @Published private(set) var eventAccess = CGPreflightPostEventAccess()
     @Published private(set) var saveLabel = "自动保存"
     var activeSession: WindowSession { sessions.first { $0.id == selectedSessionID } ?? sessions[0] }
     var plan: ClickPlan { get { activeSession.plan } set { activeSession.plan = newValue } }
@@ -33,6 +33,7 @@ final class WorkspaceModel: ObservableObject {
     var busyCount: Int { sessions.filter { $0.engine.state.busy }.count }
     var allPaused: Bool { busyCount > 0 && sessions.filter { $0.engine.state.busy }.allSatisfy { $0.engine.state == .paused } }
     var onShowMainWindow: (() -> Void)?
+    var onShowSettings: (() -> Void)?
     let hotkeys = GlobalHotkeys()
     private let picker = PointPicker()
     private let menuBar = MenuBarControl()
@@ -60,6 +61,7 @@ final class WorkspaceModel: ObservableObject {
         hotkeys.onStop = { [weak self] in self?.stopAll(source: "全局停止快捷键") }
         hotkeys.onPause = { [weak self] in self?.togglePauseAll() }
         menuBar.onShow = { [weak self] in self?.onShowMainWindow?() }
+        menuBar.onSettings = { [weak self] in self?.onShowSettings?() }
         menuBar.onPause = { [weak self] in self?.togglePauseAll() }
         menuBar.onStop = { [weak self] in self?.stopAll(source: "菜单栏停止") }
         refreshWindows()
@@ -129,7 +131,12 @@ final class WorkspaceModel: ObservableObject {
         plan.windowCoordinates ? "以窗口左上角为 (0, 0)，包含标题栏；单位为点。" : "以主屏幕左上角为 (0, 0)；多显示器坐标可能为负数。"
     }
 
-    func refreshPermissions() { accessibility = AXIsProcessTrusted(); eventAccess = CGPreflightPostEventAccess() }
+    func refreshPermissions() {
+        let trusted = AXIsProcessTrusted()
+        let canPost = CGPreflightPostEventAccess()
+        if accessibility != trusted { accessibility = trusted }
+        if eventAccess != canPost { eventAccess = canPost }
+    }
     func refreshWindows() {
         refreshPermissions()
         guard !refreshing else { return }
@@ -139,7 +146,7 @@ final class WorkspaceModel: ObservableObject {
             windows = items; refreshing = false
             for session in sessions where !session.engine.state.busy {
                 if let previous = session.target,
-                   let current = items.first(where: { $0.id == previous.id && $0.pid == previous.pid && $0.launchDate == previous.launchDate }) {
+                   let current = items.first(where: { $0.isSameWindow(as: previous) }) {
                     if previous.frame.size != current.frame.size { session.preview = nil }
                     session.target = current
                 }
@@ -150,7 +157,7 @@ final class WorkspaceModel: ObservableObject {
         NSApp.keyWindow?.makeFirstResponder(nil); picker.cancel()
         cancelDragPlacement()
         if let existing = sessions.first(where: { session in
-            if let window { return session.target?.id == window.id && session.target?.pid == window.pid && session.target?.launchDate == window.launchDate }
+            if let window { return session.target?.isSameWindow(as: window) == true }
             return !session.plan.windowCoordinates
         }) { selectSession(existing.id); return }
         if let window,
@@ -326,12 +333,11 @@ final class WorkspaceModel: ObservableObject {
             } catch { message = error.localizedDescription }
         }
     }
-    func requestAccess() {
+    func requestOperationAccess() {
         let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
         _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
         if AXIsProcessTrusted() && !CGPreflightPostEventAccess() { _ = CGRequestPostEventAccess() }
         refreshPermissions()
-        message = "请在系统设置中为“Mac多窗口连点器”开启辅助功能权限。若已开启但仍提示未生效，请退出并重新打开本应用。"
     }
     func start() {
         NSApp.keyWindow?.makeFirstResponder(nil)
