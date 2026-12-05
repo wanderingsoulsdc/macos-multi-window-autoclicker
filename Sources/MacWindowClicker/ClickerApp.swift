@@ -56,6 +56,7 @@ private struct WorkspaceWindowContent: View {
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
     @Environment(\.openSettings) private var openSettings
+    @Environment(\.colorScheme) private var scheme
     @ObservedObject var model: WorkspaceModel
     let delegate: AppDelegate
     var compact = false
@@ -74,7 +75,7 @@ private struct WorkspaceWindowContent: View {
                 .frame(minWidth: 1050, minHeight: 700)
             }
         }
-        .tint(Color(red: 0.05, green: 0.49, blue: 0.48))
+        .tint(WorkbenchPalette(scheme: scheme).accent)
         .onAppear {
             delegate.workspace = model
             let show = showMain

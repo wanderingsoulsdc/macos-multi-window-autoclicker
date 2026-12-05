@@ -12,7 +12,7 @@ struct RunHistoryPanel: View {
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.top, 5)
-        }.frame(height: 90)
+        }
     }
 
     private var historyText: String {

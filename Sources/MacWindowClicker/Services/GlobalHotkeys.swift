@@ -51,7 +51,8 @@ final class MenuBarControl: NSObject {
     var onStop: (() -> Void)?
     override init() {
         super.init()
-        item.button?.image = NSImage(systemSymbolName: "cursorarrow.click", accessibilityDescription: "Mac多窗口连点器")
+        item.button?.image = BrandIcon.menuBarImage
+        item.button?.setAccessibilityLabel("Mac多窗口连点器")
         item.button?.toolTip = "Mac多窗口连点器 · 关闭窗口后继续运行 · 右键菜单可退出"
         let menu = NSMenu()
         for (title, selector) in [("打开Mac多窗口连点器", #selector(show)), ("设置…", #selector(settings)),

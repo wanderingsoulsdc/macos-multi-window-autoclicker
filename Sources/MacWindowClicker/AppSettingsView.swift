@@ -7,10 +7,17 @@ struct AppSettingsView: View {
     @ObservedObject private var notifications = RunNotifications.shared
     @State private var screenCaptureAccess = CGPreflightScreenCaptureAccess()
     @State private var settingsOpenFailed = false
+    @Environment(\.colorScheme) private var scheme
+    private var palette: WorkbenchPalette { WorkbenchPalette(scheme: scheme) }
 
     var body: some View {
-        Form {
-            Section("系统权限") {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(spacing: 0) {
+                HStack {
+                    Text("系统权限").font(.headline)
+                    Spacer()
+                    Button("重新检测", systemImage: "arrow.clockwise") { Task { await refresh() } }
+                }.padding(.bottom, 8)
                 permissionRow("辅助功能", detail: operationDetail, status: operationsReady ? "已就绪" : "待授权",
                               ready: operationsReady) {
                     if !operationsReady {
@@ -20,7 +27,8 @@ struct AppSettingsView: View {
                     }
                     settingsButton("打开辅助功能", pane: .accessibility)
                 }
-                permissionRow("屏幕录制", detail: "截取窗口预览时需要", status: screenCaptureAccess ? "已允许" : "未允许",
+                Rectangle().fill(palette.line).frame(height: 1)
+                permissionRow("屏幕录制", detail: "截取窗口预览和找图时需要", status: screenCaptureAccess ? "已允许" : "未允许",
                               ready: screenCaptureAccess) {
                     if !screenCaptureAccess {
                         Button("请求授权") {
@@ -32,6 +40,7 @@ struct AppSettingsView: View {
                     }
                     settingsButton("打开屏幕录制", pane: .screenRecording)
                 }
+                Rectangle().fill(palette.line).frame(height: 1)
                 permissionRow("通知", detail: "显示任务结束横幅和通知中心记录", status: notificationStatus,
                               ready: notifications.access == .banner || notifications.access == .quiet) {
                     if notifications.access == .notRequested {
@@ -41,14 +50,15 @@ struct AppSettingsView: View {
                     }
                     settingsButton("打开通知设置", pane: .notifications)
                 }
-                HStack {
-                    Text("授权后若仍显示未就绪，请退出并重新打开应用。")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Spacer()
-                    Button("重新检测", systemImage: "arrow.clockwise") { Task { await refresh() } }
-                }
+                Text("授权后若仍显示未就绪，请退出并重新打开应用。")
+                    .font(.caption).foregroundStyle(palette.muted)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 5)
             }
-            Section("任务结束提醒") {
+            .padding(14)
+            .background(palette.lifted, in: RoundedRectangle(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(palette.line).allowsHitTesting(false))
+            VStack(alignment: .leading, spacing: 11) {
+                Text("任务结束提醒").font(.headline)
                 HStack {
                     Toggle("任务结束时播放提示音", isOn: $notifications.playsEndSound)
                         .disabled(!notifications.canPreviewSound)
@@ -57,11 +67,16 @@ struct AppSettingsView: View {
                         .disabled(!notifications.canPreviewSound)
                 }
                 Text("铃声由连点器播放。横幅和通知中心记录由 macOS 管理。")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(palette.muted)
             }
+            .padding(14)
+            .background(palette.lifted, in: RoundedRectangle(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(palette.line).allowsHitTesting(false))
         }
-        .formStyle(.grouped)
-        .frame(width: 610, height: 430)
+        .padding(16)
+        .frame(width: 630)
+        .background(palette.paper)
+        .tint(palette.accent)
         .task { await refresh() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             Task { await refresh() }
@@ -102,13 +117,15 @@ struct AppSettingsView: View {
         HStack(spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(title).fontWeight(.medium)
-                Text(detail).font(.caption).foregroundStyle(.secondary)
+                Text(detail).font(.caption).foregroundStyle(palette.muted)
             }
             Spacer(minLength: 0)
             Label(status, systemImage: ready ? "checkmark.circle.fill" : "circle")
-                .font(.caption).foregroundStyle(ready ? Color.teal : Color.secondary)
+                .font(.caption).foregroundStyle(ready ? palette.accent : palette.muted)
             actions()
         }
+        .padding(.vertical, 9)
+        .controlSize(.small)
     }
 
     private func settingsButton(_ title: String, pane: SystemPermissionPane) -> some View {

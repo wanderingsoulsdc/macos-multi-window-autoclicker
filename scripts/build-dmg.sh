@@ -1,7 +1,7 @@
 #!/bin/zsh
 set -eu
 cd -- "${0:A:h:h}"
-source_app="$PWD/dist/Mac多窗口连点器.app"
+source_app="${MAC_CLICKER_APP_BUNDLE:-$PWD/dist/Mac多窗口连点器.app}"
 [[ -d "$source_app" ]] || { print -u2 '请先运行 zsh scripts/build-app.sh'; exit 1; }
 version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$source_app/Contents/Info.plist")
 architecture=$(lipo -archs "$source_app/Contents/MacOS/MacWindowClicker" | tr ' ' '-')

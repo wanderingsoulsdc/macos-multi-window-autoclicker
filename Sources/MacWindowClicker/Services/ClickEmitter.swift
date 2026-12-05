@@ -71,9 +71,18 @@ final class ClickEmitter {
         if mode != .foreground && (window == nil || setWindowLocation == nil) {
             throw PlanError.message("当前系统不支持本应用的后台窗口接口，请手动选择其他模式。")
         }
+        guard let source = CGEventSource(stateID: .privateState) else {
+            throw PlanError.message("无法创建独立鼠标事件源。")
+        }
+        if mode != .foreground {
+            source.localEventsSuppressionInterval = 0
+            let localEvents: CGEventFilterMask = [.permitLocalMouseEvents, .permitLocalKeyboardEvents, .permitSystemDefinedEvents]
+            source.setLocalEventsFilterDuringSuppressionState(localEvents, state: .eventSuppressionStateSuppressionInterval)
+            source.setLocalEventsFilterDuringSuppressionState(localEvents, state: .eventSuppressionStateRemoteMouseDrag)
+        }
         let serial = Self.serial
         Self.serial = serial == Int.max ? 1 : serial + 1
-        return MouseSequence(mode: mode, window: window, serial: serial, setWindowLocation: setWindowLocation)
+        return MouseSequence(mode: mode, window: window, serial: serial, setWindowLocation: setWindowLocation, source: source)
     }
 
     private struct MouseSequence {
@@ -101,7 +110,7 @@ final class ClickEmitter {
         let window: WindowTarget?
         let serial: Int
         let setWindowLocation: WindowLocationSetter?
-        private let source = CGEventSource(stateID: .privateState)
+        let source: CGEventSource
 
         func make(_ phase: Phase, at position: CGPoint) throws -> CGEvent {
             let event: CGEvent?
@@ -116,6 +125,11 @@ final class ClickEmitter {
                                            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: Int(window.id),
                                            context: nil, eventNumber: serial, clickCount: 1,
                                            pressure: phase == .up ? 0 : 1)?.cgEvent
+                if let event {
+                    let eventFlags = event.flags
+                    event.setSource(source)
+                    event.flags = eventFlags
+                }
                 event?.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(window.id))
                 event?.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(window.id))
                 event?.setIntegerValueField(.mouseEventSubtype, value: 3)

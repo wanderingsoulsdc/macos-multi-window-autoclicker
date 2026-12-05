@@ -13,6 +13,7 @@ struct StepList: View {
     @State private var frames: [UUID: CGRect] = [:]
     @State private var collapsed: Set<UUID> = []
     @State private var groupEditor: GroupEditorRequest?
+    @Environment(\.colorScheme) private var scheme
     static let coordinateSpace = "execution-list"
 
     var body: some View {
@@ -30,7 +31,7 @@ struct StepList: View {
                                         ForEach(Array(model.plan.points[block.indices].enumerated()), id: \.element.id) { offset, point in
                                             let index = block.indices.lowerBound + offset
                                             let id = point.id
-                                            tracked(id, drop: drop) { stepRow(at: index, canMove: block.indices.count > 1, size: viewport.size) }
+                                            tracked(id, drop: drop) { stepRow(at: index, size: viewport.size) }
                                                 .padding(.leading, 12).id(id)
                                         }
                                     }
@@ -39,7 +40,7 @@ struct StepList: View {
                                 .modifier(StepFrame(id: group.id, marked: drop?.id == group.id && drag?.stepID != group.id, placement: drop?.placement))
                             } else {
                                 tracked(block.id, drop: drop) {
-                                    stepRow(at: block.indices.lowerBound, canMove: blocks.count > 1, size: viewport.size)
+                                    stepRow(at: block.indices.lowerBound, size: viewport.size)
                                 }
                             }
                         }
@@ -55,13 +56,13 @@ struct StepList: View {
         .sheet(item: $groupEditor) { GroupEditor(model: model, request: $0) }
     }
 
-    private func stepRow(at index: Int, canMove: Bool, size: CGSize) -> some View {
+    private func stepRow(at index: Int, size: CGSize) -> some View {
         let point = model.plan.points[index]
         let create: (() -> Void)? = model.plan.groupEndChoices(startingAt: point.id).isEmpty ? nil : {
             groupEditor = .create(point.id)
         }
         return PointRow(model: model, engine: engine, point: point, index: index, drag: $drag,
-                        canReorder: model.canEdit && canMove, createGroup: create) { location in
+                        canReorder: model.canEdit && model.plan.points.count > 1, createGroup: create) { location in
             finishDrag(from: point.id, at: location, in: size)
         }
     }
@@ -93,7 +94,7 @@ struct StepList: View {
                 .accessibilityLabel("\(group.title)操作").disabled(!model.canEdit)
         }
         .padding(.horizontal, 8).padding(.vertical, 8)
-        .background(active ? Color.accentColor.opacity(0.15) : .clear, in: RoundedRectangle(cornerRadius: 7))
+        .background(active ? WorkbenchPalette(scheme: scheme).selected : .clear, in: RoundedRectangle(cornerRadius: 7))
     }
 
     private func tracked<V: View>(_ id: UUID, drop: (id: UUID, placement: ClickPlan.MovePlacement)?, @ViewBuilder content: () -> V) -> some View {
@@ -106,26 +107,39 @@ struct StepList: View {
         model.movePoint(id, relativeTo: target.id, placement: target.placement)
     }
 
-    private func siblings(of id: UUID) -> [UUID] {
-        if let parent = model.plan.points.first(where: { $0.id == id })?.groupID {
-            return model.plan.points.filter { $0.groupID == parent }.map(\.id)
-        }
-        return model.plan.executionBlocks.map(\.id)
-    }
-
     private func destination(from id: UUID, at location: CGPoint, in size: CGSize) -> (id: UUID, placement: ClickPlan.MovePlacement)? {
         let viewport = CGRect(origin: .zero, size: size)
         guard model.canEdit, viewport.contains(location) else { return nil }
-        let candidates = siblings(of: id).compactMap { key -> (UUID, CGRect)? in
+        let blocks = model.plan.executionBlocks
+        let movingStep = model.plan.points.contains { $0.id == id }
+        let candidates = blocks.compactMap { block -> (ExecutionBlock, CGRect)? in
+            let key = block.id
             guard let frame = frames[key], frame.intersects(viewport) else { return nil }
-            return (key, frame)
+            return (block, frame)
         }
-        if let parent = model.plan.points.first(where: { $0.id == id })?.groupID,
-           frames[parent]?.contains(location) != true { return nil }
-        let nearest = candidates.first(where: { $0.1.contains(location) }) ?? candidates.min {
-            abs($0.1.midY - location.y) < abs($1.1.midY - location.y)
+        if let (block, frame) = candidates.first(where: { $0.1.contains(location) }) {
+            if movingStep, let group = block.group {
+                // The thin top and bottom edges still let a step sit outside the group.
+                if location.y < frame.minY + 4 { return (group.id, .before) }
+                if location.y >= frame.maxY - 4 { return (group.id, .after) }
+                if !collapsed.contains(group.id) {
+                    let rows = model.plan.points[block.indices].compactMap { point -> (UUID, CGRect)? in
+                        frames[point.id].map { (point.id, $0) }
+                    }
+                    if let first = rows.first, location.y >= first.1.minY,
+                       let row = rows.min(by: { abs($0.1.midY - location.y) < abs($1.1.midY - location.y) }) {
+                        return (row.0, location.y < row.1.midY ? .before : .after)
+                    }
+                }
+                return (group.id, .inside)
+            }
+            return (block.id, location.y < frame.midY ? .before : .after)
         }
-        return nearest.map { ($0.0, location.y < $0.1.midY ? .before : .after) }
+        let boundaries = candidates.flatMap { block, frame in
+            [(block.id, ClickPlan.MovePlacement.before, frame.minY),
+             (block.id, ClickPlan.MovePlacement.after, frame.maxY)]
+        }
+        return boundaries.min { abs($0.2 - location.y) < abs($1.2 - location.y) }.map { ($0.0, $0.1) }
     }
 
     private func scrollDirection(in size: CGSize) -> Int {
@@ -142,7 +156,14 @@ struct StepList: View {
         let viewport = CGRect(origin: .zero, size: size)
         while !Task.isCancelled && scrollDirection(in: size) == direction {
             guard let drag else { return }
-            let ids = siblings(of: drag.stepID)
+            let blocks = model.plan.executionBlocks
+            let movingStep = model.plan.points.contains { $0.id == drag.stepID }
+            let ids = blocks.flatMap { block -> [UUID] in
+                if movingStep, let group = block.group, !collapsed.contains(group.id) {
+                    return [block.id] + model.plan.points[block.indices].map(\.id)
+                }
+                return [block.id]
+            }
             let visible = ids.indices.filter { frames[ids[$0]]?.intersects(viewport) == true }
             guard let edge = direction < 0 ? visible.first : visible.last,
                   ids.indices.contains(edge + direction) else { return }
@@ -177,7 +198,7 @@ struct StepSortHandle<Content: View>: View {
                 .onChange(of: dragging) { _, active in
                     if !active, drag?.stepID == id { drag = nil }
                 }
-                .help("拖动手柄调整执行顺序")
+                .help("拖动手柄调整顺序。将步骤拖到循环组标题，可加入组尾。")
                 .accessibilityElement(children: .ignore).accessibilityLabel(label)
                 .accessibilityAdjustableAction { direction in
                     switch direction {
@@ -194,14 +215,24 @@ private struct StepFrame: ViewModifier {
     let id: UUID
     let marked: Bool
     let placement: ClickPlan.MovePlacement?
+    @Environment(\.colorScheme) private var scheme
 
     func body(content: Content) -> some View {
+        let accent = WorkbenchPalette(scheme: scheme).accent
         content.background {
             GeometryReader { row in
                 Color.clear.preference(key: StepFrames.self, value: [id: row.frame(in: .named(StepList.coordinateSpace))])
             }
         }.overlay(alignment: placement == .after ? .bottom : .top) {
-            if marked { Capsule().fill(Color.accentColor).frame(height: 2).allowsHitTesting(false).accessibilityHidden(true) }
+            if marked {
+                if placement == .inside {
+                    RoundedRectangle(cornerRadius: 7).fill(accent.opacity(0.12))
+                        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(accent, lineWidth: 2))
+                        .allowsHitTesting(false).accessibilityHidden(true)
+                } else {
+                    Capsule().fill(accent).frame(height: 2).allowsHitTesting(false).accessibilityHidden(true)
+                }
+            }
         }
     }
 }

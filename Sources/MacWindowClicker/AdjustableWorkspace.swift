@@ -12,14 +12,15 @@ struct AdjustableWorkspace<Preview: View, Sequence: View>: View {
     @Binding var proportion: Double
     @ViewBuilder var preview: () -> Preview
     @ViewBuilder var sequence: () -> Sequence
+    @Environment(\.colorScheme) private var scheme
     @State private var dragStart: Double?
     private let divider: CGFloat = 12
     var body: some View {
         GeometryReader { geometry in
             let stacked = arrangement == .stacked
             let extent = max(1, (stacked ? geometry.size.height : geometry.size.width) - divider)
-            let minimumFirst = min(stacked ? 170.0 : 200.0, extent * 0.45)
-            let minimumSecond = min(stacked ? 125.0 : 190.0, extent * 0.4)
+            let minimumFirst = min(stacked ? 170.0 : 245.0, extent * 0.45)
+            let minimumSecond = min(stacked ? 125.0 : 278.0, extent * 0.43)
             let first = min(extent - minimumSecond, max(minimumFirst, extent * proportion))
             if stacked {
                 VStack(spacing: 0) {
@@ -38,8 +39,9 @@ struct AdjustableWorkspace<Preview: View, Sequence: View>: View {
     }
     private func handle(stacked: Bool, extent: CGFloat, first: CGFloat, minimumFirst: CGFloat, minimumSecond: CGFloat) -> some View {
         ZStack {
-            Color.primary.opacity(0.035)
-            Capsule().fill(.secondary.opacity(0.5)).frame(width: stacked ? 36 : 3, height: stacked ? 3 : 36)
+            Color.clear
+            Capsule().fill(WorkbenchPalette(scheme: scheme).muted.opacity(0.5))
+                .frame(width: stacked ? 31 : 3, height: stacked ? 3 : 31)
         }
         .frame(width: stacked ? nil : divider, height: stacked ? divider : nil)
         .contentShape(Rectangle())
@@ -52,7 +54,7 @@ struct AdjustableWorkspace<Preview: View, Sequence: View>: View {
             let delta = stacked ? value.translation.height : value.translation.width
             proportion = min(1 - minimumSecond / extent, max(minimumFirst / extent, (dragStart ?? proportion) + delta / extent))
         }.onEnded { _ in dragStart = nil })
-        .onTapGesture(count: 2) { proportion = 0.6 }
+        .onTapGesture(count: 2) { proportion = stacked ? 0.62 : 0.56 }
         .help("拖动调整预览和点击顺序大小；双击恢复默认比例")
         .accessibilityLabel("预览与点击顺序分隔线")
         .accessibilityValue("预览占 \(Int(proportion * 100))%")

@@ -4,20 +4,28 @@ import ClickerCore
 struct PointCanvas: View {
     @ObservedObject var model: WorkspaceModel
     @ObservedObject var engine: RunEngine
+    @Environment(\.colorScheme) private var scheme
+    private var palette: WorkbenchPalette { WorkbenchPalette(scheme: scheme) }
     @State private var zoom: Double = 0
     @State private var fitScale: Double = 1
     var body: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 9) {
             HStack(spacing: 6) {
-                Text(model.preview == nil ? "坐标画布" : "窗口预览").font(.system(size: 11, weight: .medium))
-                Text("\(Int(model.canvasFrame.width)) × \(Int(model.canvasFrame.height)) 点")
-                    .font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(model.preview == nil ? "坐标画布" : "窗口预览").font(.callout.weight(.semibold))
+                    Text("\(Int(model.canvasFrame.width)) × \(Int(model.canvasFrame.height)) 点")
+                        .font(.caption2.monospacedDigit()).foregroundStyle(palette.muted)
+                }
                 Spacer(minLength: 0)
                 if model.target != nil {
-                    Button { model.capturePreview() } label: { Image(systemName: model.capturing ? "hourglass" : "camera") }
+                    Button {
+                        model.capturePreview()
+                    } label: {
+                        Label("截取预览", systemImage: model.capturing ? "hourglass" : "camera")
+                    }
                         .disabled(model.capturing || !model.canEdit).accessibilityLabel("截取窗口预览").help("刷新完整窗口截图")
                 }
-            }.buttonStyle(.borderless)
+            }.controlSize(.small)
             HStack(spacing: 8) {
                 Button { zoom = max(0.05, (zoom == 0 ? fitScale : zoom) / 1.25) } label: { Image(systemName: "minus.magnifyingglass") }
                     .accessibilityLabel("缩小预览")
@@ -40,17 +48,19 @@ struct PointCanvas: View {
                                 model.tapCanvas(at: transform.logicalPoint(event.location))
                             })
                         ForEach(Array(model.plan.points.enumerated()), id: \.element.id) { index, point in
-                            CanvasStep(point: point, number: index + 1, transform: transform,
-                                       selected: model.selectedPoint == point.id,
-                                       running: engine.currentPoint == point.id && engine.state.busy,
-                                       editable: model.canEdit,
-                                       select: { model.selectedPoint = point.id },
-                                       move: { model.repositionPoint(point.id, handle: $0, to: $1) })
-                                .allowsHitTesting(model.dragPlacement == nil)
-                                .zIndex(model.selectedPoint == point.id ? 1 : 0)
+                            if point.imageClick == nil {
+                                CanvasStep(point: point, number: index + 1, transform: transform,
+                                           selected: model.selectedPoint == point.id,
+                                           running: engine.currentPoint == point.id && engine.state.busy,
+                                           editable: model.canEdit,
+                                           select: { model.selectedPoint = point.id },
+                                           move: { model.repositionPoint(point.id, handle: $0, to: $1) })
+                                    .allowsHitTesting(model.dragPlacement == nil)
+                                    .zIndex(model.selectedPoint == point.id ? 1 : 0)
+                            }
                         }
                         if case .end(let start) = model.dragPlacement, frame.contains(start) {
-                            Circle().fill(Color.accentColor).overlay(Circle().strokeBorder(.white, lineWidth: 2))
+                            Circle().fill(palette.accent).overlay(Circle().strokeBorder(.white, lineWidth: 2))
                                 .frame(width: 14, height: 14).position(transform.displayedPoint(start))
                                 .allowsHitTesting(false).accessibilityHidden(true).zIndex(2)
                         }
@@ -63,16 +73,19 @@ struct PointCanvas: View {
                 .onAppear { updateFit(geometry.size) }
                 .onChange(of: geometry.size) { _, size in updateFit(size) }
                 .onChange(of: model.canvasFrame) { _, _ in updateFit(geometry.size) }
-            }.clipped()
+            }
+            .background(palette.canvas, in: RoundedRectangle(cornerRadius: 7))
+            .clipShape(RoundedRectangle(cornerRadius: 7))
             HStack {
-                Text(canvasHint).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(2)
+                Text(canvasHint).font(.caption2).foregroundStyle(palette.muted).lineLimit(2)
                 if model.dragPlacement != nil {
                     Button("取消", action: model.cancelDragPlacement).buttonStyle(.borderless).font(.caption)
                 }
             }
         }
         .padding(12).frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 10))
+        .background(palette.lifted, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.line).allowsHitTesting(false))
     }
     private var canvasHint: String {
         switch model.dragPlacement {
@@ -87,7 +100,7 @@ struct PointCanvas: View {
     }
     private func canvasBackground(size: CGSize) -> some View {
         ZStack {
-            Rectangle().fill(Color(nsColor: .textBackgroundColor))
+            Rectangle().fill(palette.paper)
             if let preview = model.preview {
                 Image(decorative: preview.image, scale: 1)
                     .resizable().interpolation(.high).scaledToFit()
@@ -109,7 +122,8 @@ struct PointCanvas: View {
                     .font(.title3).foregroundStyle(.secondary.opacity(0.65)).allowsHitTesting(false)
             }
         }.frame(width: size.width, height: size.height)
-            .overlay(Rectangle().stroke(.primary.opacity(0.1), lineWidth: 1).allowsHitTesting(false))
+            .overlay(Rectangle().strokeBorder(palette.line).allowsHitTesting(false))
+            .shadow(color: .black.opacity(model.preview == nil ? 0 : 0.12), radius: 8, y: 3)
     }
 }
 
@@ -123,8 +137,12 @@ private struct CanvasStep: View {
     let editable: Bool
     let select: () -> Void
     let move: (PointHandle, CGPoint) -> Void
+    @Environment(\.colorScheme) private var scheme
     @GestureState private var interaction = MarkerInteraction()
-    private var tint: Color { running ? .orange : .accentColor }
+    private var tint: Color {
+        let palette = WorkbenchPalette(scheme: scheme)
+        return running ? palette.waiting : palette.accent
+    }
 
     private func position(for handle: PointHandle, at origin: CGPoint) -> CGPoint {
         guard interaction.handle == handle else { return origin }
@@ -166,7 +184,7 @@ private struct CanvasStep: View {
             else { Text(String(number)) }
         }
             .font(.system(size: handle == .end ? 9 : 11, weight: .bold, design: .rounded))
-            .foregroundStyle(.white).frame(width: size, height: size)
+            .foregroundStyle(scheme == .dark ? .black : .white).frame(width: size, height: size)
             .background(tint, in: Circle())
             .overlay(Circle().stroke(.white, lineWidth: selected || held ? 3 : 1.5))
             .shadow(color: .black.opacity(held ? 0.3 : 0.18), radius: held ? 6 : 3, y: 1)

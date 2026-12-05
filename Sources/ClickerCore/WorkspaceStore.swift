@@ -16,6 +16,9 @@ public struct WorkspaceDocument: Codable, Equatable {
               Set(sessions.map(\.id)).count == sessions.count,
               sessions.contains(where: { $0.id == selectedID }) else { throw PlanError.message("多窗口方案格式无效，最多可保留 30 个标签。") }
         for session in sessions { try session.plan.validate() }
+        guard sessions.reduce(0, { $0 + $1.plan.imageSampleBytes }) <= ImageClick.workspaceByteLimit else {
+            throw PlanError.message("所有标签的样图总量已达上限。")
+        }
     }
 }
 

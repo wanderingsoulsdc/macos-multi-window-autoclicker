@@ -12,6 +12,8 @@ xcrun swiftc -parse-as-library -swift-version 5 -I "$object_dir" \
   "$object_dir/ClickerCore.o" \
   Sources/MacWindowClicker/Services/ClickEmitter.swift \
   Sources/MacWindowClicker/Services/WindowCatalog.swift \
+  Sources/MacWindowClicker/Services/PreviewCapture.swift \
+  Sources/MacWindowClicker/Services/ImageRecognition.swift \
   Sources/MacWindowClicker/Services/RunEngine.swift \
   "$PWD/Validation/ProductionIntegration.swift" \
   -framework AppKit -framework ApplicationServices -o Validation/build/production-integration

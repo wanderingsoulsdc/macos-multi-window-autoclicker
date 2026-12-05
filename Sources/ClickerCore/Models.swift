@@ -52,15 +52,21 @@ public struct ClickPoint: Codable, Identifiable, Equatable {
     public var interval: Double
     public var enabled: Bool
     public var drag: DragMotion?
+    public var imageClick: ImageClick?
     public var groupID: UUID?
     public init(id: UUID = UUID(), name: String = "", x: Double = 0, y: Double = 0,
-                count: Int = 1, interval: Double = 0.5, enabled: Bool = true, drag: DragMotion? = nil) {
+                count: Int = 1, interval: Double = 0.5, enabled: Bool = true, drag: DragMotion? = nil,
+                imageClick: ImageClick? = nil) {
         self.id = id; self.name = name; self.x = x; self.y = y
         self.count = count; self.interval = interval; self.enabled = enabled
         self.drag = drag
+        self.imageClick = imageClick
     }
     public var position: CGPoint { CGPoint(x: x, y: y) }
-    public var kind: String { drag == nil ? "点击点" : "拖动" }
+    public var kind: String {
+        if imageClick != nil { return "找图并点击" }
+        return drag == nil ? "点击点" : "拖动"
+    }
     public func displayName(at index: Int) -> String { name.isEmpty ? "\(kind) \(index + 1)" : name }
 }
 
@@ -83,6 +89,41 @@ public enum StartMode: String, Codable, CaseIterable, Identifiable {
         case .countdown: return "倒计时启动"
         case .scheduled: return "指定时间启动"
         }
+    }
+}
+
+public struct RoundInterval: Codable, Equatable {
+    public static let secondsRange = 0.0...86_400.0
+    public static let roundRange = 1...999_999
+    public var minimum: Double
+    public var maximum: Double?
+    private var waitEveryRounds: Int?
+    public var everyRounds: Int {
+        get { waitEveryRounds ?? 1 }
+        set { waitEveryRounds = newValue == 1 ? nil : newValue }
+    }
+
+    public init(minimum: Double, maximum: Double? = nil, everyRounds: Int = 1) {
+        self.minimum = minimum
+        self.maximum = maximum
+        self.everyRounds = everyRounds
+    }
+
+    public func validate() throws {
+        let upper = maximum ?? minimum
+        guard Self.secondsRange.contains(minimum), Self.secondsRange.contains(upper), minimum <= upper else {
+            throw PlanError.message("轮次间隔须在 0～86,400 秒内，最短时间不能大于最长时间。")
+        }
+        guard Self.roundRange.contains(everyRounds) else {
+            throw PlanError.message("请输入 1～999,999，设定每几轮等待一次。")
+        }
+    }
+
+    func delay(after round: Int) throws -> Double {
+        try validate()
+        guard round.isMultiple(of: everyRounds) else { return 0 }
+        if let maximum { return Double.random(in: minimum...maximum) }
+        return minimum
     }
 }
 
@@ -110,6 +151,9 @@ public struct ClickPlan: Codable, Equatable {
     // Optional so existing workspace and exported plans still decode.
     public var startModeOverride: StartMode?
     public var scheduledStart: Date?
+    public var roundInterval: RoundInterval? {
+        didSet { updateFormatVersion() }
+    }
     public init() {}
     public var startMode: StartMode {
         get { startModeOverride ?? (startDelay == 0 ? .immediate : .countdown) }
@@ -117,14 +161,18 @@ public struct ClickPlan: Codable, Equatable {
     }
     public var activePoints: [ClickPoint] { points.filter(\.enabled) }
     public var includesDrag: Bool { points.contains { $0.drag != nil } }
+    public var includesImageClick: Bool { points.contains { $0.imageClick != nil } }
+    public var imageSampleBytes: Int { points.reduce(0) { $0 + ($1.imageClick?.pixels.count ?? 0) } }
 
     private mutating func updateFormatVersion() {
-        guard (1...3).contains(version) else { return }
-        version = points.contains { $0.groupID != nil } ? 3 : (includesDrag ? 2 : 1)
+        guard (1...6).contains(version) else { return }
+        if let roundInterval { version = roundInterval.everyRounds == 1 ? 5 : 6 }
+        else if includesImageClick { version = 4 }
+        else { version = points.contains { $0.groupID != nil } ? 3 : (includesDrag ? 2 : 1) }
     }
 
     public enum DuplicatePlacement { case belowEach, bottom }
-    public enum MovePlacement { case before, after }
+    public enum MovePlacement { case before, after, inside }
 
     /// Copy a snapshot of the requested steps in execution order.
     @discardableResult
@@ -153,13 +201,22 @@ public struct ClickPlan: Codable, Equatable {
 
     @discardableResult
     public mutating func moveStep(_ id: UUID, relativeTo otherID: UUID, placement: MovePlacement) -> Bool {
-        guard id != otherID, let source = moveRange(for: id), let target = moveRange(for: otherID),
-              source.parent == target.parent else { return false }
-        let boundary = placement == .after ? target.range.upperBound : target.range.lowerBound
+        guard id != otherID, let source = moveRange(for: id), let target = moveRange(for: otherID) else { return false }
+        let movingStep = points[source.range.lowerBound].id == id
+        let newParent: UUID?
+        if placement == .inside {
+            guard movingStep, points[target.range.lowerBound].id != otherID else { return false }
+            newParent = otherID
+        } else {
+            guard movingStep || target.parent == nil else { return false }
+            newParent = target.parent
+        }
+        let boundary = placement == .before ? target.range.lowerBound : target.range.upperBound
         let destination = boundary - (source.range.lowerBound < boundary ? source.range.count : 0)
-        guard source.range.lowerBound != destination else { return false }
+        guard source.range.lowerBound != destination || source.parent != newParent else { return false }
         var reordered = points
-        let steps = Array(reordered[source.range])
+        var steps = Array(reordered[source.range])
+        if movingStep { steps[0].groupID = newParent }
         reordered.removeSubrange(source.range)
         reordered.insert(contentsOf: steps, at: destination)
         points = reordered
@@ -184,13 +241,19 @@ public struct ClickPlan: Codable, Equatable {
     }
 
     public func validate() throws {
-        guard version == 3 || ((version == 2 || (version == 1 && !includesDrag)) &&
-                points.allSatisfy({ $0.groupID == nil }) && (groupSettings ?? []).isEmpty) else {
+        let hasGroups = points.contains { $0.groupID != nil } || !(groupSettings ?? []).isEmpty
+        guard (1...6).contains(version), version >= 2 || !includesDrag, version >= 3 || !hasGroups,
+              version >= 4 || !includesImageClick, version >= 5 || roundInterval == nil,
+              version == 6 || (roundInterval?.everyRounds ?? 1) == 1 else {
             throw PlanError.message("这个方案的文件版本暂不支持。")
         }
         guard points.count <= Self.maximumSteps else { throw PlanError.message("一个方案最多包含 \(Self.maximumSteps) 个步骤。") }
+        guard imageSampleBytes <= ImageClick.planByteLimit else {
+            throw PlanError.message("此方案的样图总量已达上限，请减少样图数量或缩小框选范围。")
+        }
         guard Set(points.map(\.id)).count == points.count else { throw PlanError.message("方案中有重复的步骤标识。") }
         try validateGroups()
+        try roundInterval?.validate()
         guard (1...999_999).contains(rounds), startDelay.isFinite, (0...86_400).contains(startDelay) else {
             throw PlanError.message("轮数应为 1～999999，倒计时应为 0～86400 秒。")
         }
@@ -200,6 +263,12 @@ public struct ClickPlan: Codable, Equatable {
             }
             guard (1...999_999).contains(point.count), point.interval.isFinite, (0.05...3600).contains(point.interval) else {
                 throw PlanError.message("第 \(index + 1) 步的次数应为 1～999999，等待时间应为 0.05～3600 秒。")
+            }
+            if let imageClick = point.imageClick {
+                guard windowCoordinates, point.drag == nil else {
+                    throw PlanError.message("找图并点击需要绑定窗口，且不能与拖动共用一个步骤。")
+                }
+                try imageClick.validate()
             }
             if let drag = point.drag {
                 guard Self.validPosition(drag.end), drag.end != point.position else {
@@ -222,6 +291,11 @@ public struct ClickPlan: Codable, Equatable {
     public func validateForRun() throws {
         try validate()
         guard !activePoints.isEmpty else { throw PlanError.message("请先添加并启用至少一个步骤。") }
+    }
+
+    public func delayAfterRound(_ round: Int) throws -> Double {
+        guard round >= 1, repeatForever || round < rounds, let roundInterval else { return 0 }
+        return try roundInterval.delay(after: round)
     }
 
     public func launchTiming(now: Date = .now) throws -> LaunchTiming {

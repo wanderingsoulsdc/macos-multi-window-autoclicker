@@ -203,6 +203,32 @@ final class WorkspaceModel: ObservableObject {
         dragPlacement = .start
     }
 
+    func saveImageClick(_ sample: ImageClick, pointID: UUID?, sessionID: UUID, target: WindowTarget) throws {
+        guard canEdit, activeSession.id == sessionID, self.target?.isSameWindow(as: target) == true else {
+            throw PlanError.message("原目标窗口或标签已更改，请重新打开找图设置。")
+        }
+        try sample.validate()
+        let stepID: UUID
+        var updated = plan
+        if let pointID {
+            guard let index = updated.points.firstIndex(where: { $0.id == pointID && $0.imageClick != nil }) else {
+                throw PlanError.message("原找图步骤已移除。")
+            }
+            updated.points[index].imageClick = sample
+            stepID = pointID
+        } else {
+            guard updated.points.count < ClickPlan.maximumSteps else {
+                throw PlanError.message("此方案的步骤已达上限。")
+            }
+            let step = ClickPoint(imageClick: sample)
+            updated.points.append(step)
+            stepID = step.id
+        }
+        try checkImageCapacity(replacingActivePlanWith: updated)
+        plan = updated
+        selectedPoint = stepID
+    }
+
     func cancelDragPlacement() {
         if dragPlacement != nil { dragPlacement = nil }
     }
@@ -288,8 +314,17 @@ final class WorkspaceModel: ObservableObject {
         guard canEdit else { return }
         var updated = plan
         guard let firstCopy = updated.duplicateSteps(ids, placement: placement) else { return }
+        do { try checkImageCapacity(replacingActivePlanWith: updated) }
+        catch { message = error.localizedDescription; return }
         plan = updated
         selectedPoint = firstCopy
+    }
+    private func checkImageCapacity(replacingActivePlanWith updated: ClickPlan) throws {
+        let otherBytes = sessions.filter { $0.id != activeSession.id }.reduce(0) { $0 + $1.plan.imageSampleBytes }
+        guard updated.imageSampleBytes <= ImageClick.planByteLimit,
+              otherBytes + updated.imageSampleBytes <= ImageClick.workspaceByteLimit else {
+            throw PlanError.message("样图总量已达上限，请减少样图数量或缩小框选范围。")
+        }
     }
     func pickPoint() {
         guard canEdit else { return }
@@ -366,6 +401,10 @@ final class WorkspaceModel: ObservableObject {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             let loaded = try PlanStore(url: url).load()
+            let currentBytes = sessions.reduce(0) { $0 + $1.plan.imageSampleBytes }
+            guard currentBytes + loaded.imageSampleBytes <= ImageClick.workspaceByteLimit else {
+                throw PlanError.message("所有标签的样图总量已达上限。")
+            }
             if appendSession(loaded) { allowAutosave = true; changes.send() }
         } catch { message = "导入失败：" + error.localizedDescription }
     }

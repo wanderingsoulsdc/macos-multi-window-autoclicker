@@ -25,7 +25,6 @@ final class LoopGroupTests: XCTestCase {
         let first = ClickPoint(name: "A"), second = ClickPoint(name: "B"), third = ClickPoint(name: "C"), fourth = ClickPoint(name: "D")
         plan.points = [first, second, third, fourth]
         let id = try plan.createGroup(start: second.id, end: third.id, name: "组", rounds: 2)
-        XCTAssertFalse(plan.moveStep(second.id, relativeTo: first.id, placement: .before))
         XCTAssertTrue(plan.moveStep(third.id, relativeTo: second.id, placement: .before))
         XCTAssertTrue(plan.moveStep(id, relativeTo: fourth.id, placement: .after))
         XCTAssertEqual(plan.points.map(\.name), ["A", "D", "C", "B"])
@@ -34,6 +33,46 @@ final class LoopGroupTests: XCTestCase {
         XCTAssertEqual(plan.version, 1)
         XCTAssertTrue((plan.groupSettings ?? []).isEmpty)
         try plan.validate()
+    }
+
+    func testDroppingAtGroupBoundaryChangesMembershipEvenWithoutReordering() throws {
+        var plan = ClickPlan()
+        let extra = ClickPoint(name: "新增", count: 2)
+        let first = ClickPoint(name: "组首"), last = ClickPoint(name: "组尾")
+        plan.points = [extra, first, last]
+        let group = try plan.createGroup(start: first.id, end: last.id, name: "循环", rounds: 3)
+
+        XCTAssertTrue(plan.moveStep(extra.id, relativeTo: first.id, placement: .before))
+        XCTAssertEqual(plan.points.map(\.id), [extra.id, first.id, last.id])
+        XCTAssertEqual(plan.points.map(\.groupID), [group, group, group])
+        XCTAssertEqual(plan.clicksPerRound, 12)
+        try plan.validate()
+
+        XCTAssertTrue(plan.moveStep(extra.id, relativeTo: group, placement: .before))
+        XCTAssertEqual(plan.points.map(\.id), [extra.id, first.id, last.id])
+        XCTAssertEqual(plan.points.map(\.groupID), [nil, group, group])
+        XCTAssertEqual(plan.clicksPerRound, 8)
+        try plan.validate()
+    }
+
+    func testDroppingOnGroupHeaderAppendsAndCleansUpAnEmptySourceGroup() throws {
+        var plan = ClickPlan()
+        let first = ClickPoint(), second = ClickPoint(), third = ClickPoint(), fourth = ClickPoint()
+        plan.points = [first, second, third, fourth]
+        let source = try plan.createGroup(start: first.id, end: second.id, name: "组一", rounds: 2)
+        let target = try plan.createGroup(start: third.id, end: fourth.id, name: "组二", rounds: 5)
+
+        XCTAssertFalse(plan.moveStep(source, relativeTo: target, placement: .inside))
+        XCTAssertFalse(plan.moveStep(source, relativeTo: third.id, placement: .after))
+        XCTAssertTrue(plan.moveStep(first.id, relativeTo: target, placement: .inside))
+        XCTAssertTrue(plan.moveStep(second.id, relativeTo: first.id, placement: .before))
+        XCTAssertEqual(plan.points.map(\.id), [third.id, fourth.id, second.id, first.id])
+        XCTAssertEqual(plan.groupSettings?.map(\.id), [target])
+        XCTAssertEqual(plan.totalClicks, 20)
+
+        let restored = try JSONDecoder().decode(ClickPlan.self, from: JSONEncoder().encode(plan))
+        XCTAssertEqual(restored, plan)
+        try restored.validate()
     }
 
     func testCopyAndDeletionPreserveGroupMembership() throws {

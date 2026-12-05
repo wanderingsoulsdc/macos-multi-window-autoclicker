@@ -8,10 +8,10 @@ struct WindowPreview {
 }
 
 enum PreviewCapture {
-    static func capture(_ target: WindowTarget) async throws -> WindowPreview {
+    static func capture(_ target: WindowTarget, requestPermission: Bool = true) async throws -> WindowPreview {
         guard CGPreflightScreenCaptureAccess() else {
-            _ = CGRequestScreenCaptureAccess()
-            throw PlanError.message("窗口预览需要屏幕录制权限。请在系统设置中允许后重新打开应用；也可以直接在屏幕上取点。")
+            if requestPermission { _ = CGRequestScreenCaptureAccess() }
+            throw PlanError.message("窗口截图需要屏幕录制权限。请在「设置」中检查权限。")
         }
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let window = content.windows.first(where: { $0.windowID == target.id && $0.owningApplication?.processID == target.pid }) else {
