@@ -9,8 +9,8 @@ mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources" .build/Clicker.ic
 cp "$binary_dir/MacWindowClicker" "$bundle/Contents/MacOS/.MacWindowClicker.new"
 mv -f "$bundle/Contents/MacOS/.MacWindowClicker.new" "$bundle/Contents/MacOS/MacWindowClicker"
 cp Resources/MultiClick-TaskEnd.wav "$bundle/Contents/Resources/"
-xcrun swiftc -O -parse-as-library Sources/MacWindowClicker/BrandIcon.swift scripts/AppIcon.swift -o .build/generate-app-icon
-.build/generate-app-icon "$PWD/.build/Clicker.iconset"
+xcrun swiftc -O -parse-as-library scripts/AppIcon.swift -o .build/generate-app-icon
+.build/generate-app-icon "$PWD/Resources/MultiClick-AppIcon.png" "$PWD/.build/Clicker.iconset"
 iconutil -c icns .build/Clicker.iconset -o "$bundle/Contents/Resources/AppIcon.icns"
 cat > "$bundle/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -22,8 +22,8 @@ cat > "$bundle/Contents/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>MacWindowClicker</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.2.25</string>
-<key>CFBundleVersion</key><string>30</string>
+<key>CFBundleShortVersionString</key><string>0.2.27</string>
+<key>CFBundleVersion</key><string>32</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>CFBundleDevelopmentRegion</key><string>en</string>
 <key>CFBundleLocalizations</key><array><string>en</string><string>zh-Hans</string></array>

@@ -16,6 +16,7 @@ public struct RunRecord: Codable, Equatable, Sendable {
 public struct RunHistory: Sendable {
     public static let visibleLimit = 100
     private static let sizeLimit: UInt64 = 1_048_576
+    private static let archivedFileLimit = 10
     private static let io = DispatchQueue(label: "local.macwindowclicker.run-history", qos: .utility)
     private static let logger = Logger(subsystem: "local.macwindowclicker.app", category: "RunHistory")
     private let url: URL
@@ -34,6 +35,40 @@ public struct RunHistory: Sendable {
     }
 
     public static func flush() { io.sync {} }
+
+    /// Prune closed-session histories after pending records have been written.
+    public static func pruneArchives(in directory: URL, keeping activeIDs: Set<UUID>) {
+        io.async {
+            let manager = FileManager.default
+            let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey, .fileSizeKey]
+            guard let files = try? manager.contentsOfDirectory(at: directory,
+                                                               includingPropertiesForKeys: Array(keys),
+                                                               options: .skipsHiddenFiles) else { return }
+            let archives = files.compactMap { file -> (url: URL, modified: Date, size: UInt64)? in
+                guard file.pathExtension == "jsonl",
+                      let id = UUID(uuidString: file.deletingPathExtension().lastPathComponent), !activeIDs.contains(id),
+                      let values = try? file.resourceValues(forKeys: keys),
+                      values.isRegularFile == true, values.isSymbolicLink == false,
+                      let modified = values.contentModificationDate, let size = values.fileSize, size >= 0 else { return nil }
+                return (file, modified, UInt64(size))
+            }.sorted {
+                if $0.modified != $1.modified { return $0.modified > $1.modified }
+                return $0.url.lastPathComponent < $1.url.lastPathComponent
+            }
+
+            var retained = 0
+            var remainingBytes = sizeLimit * UInt64(archivedFileLimit)
+            for archive in archives {
+                if retained < archivedFileLimit, archive.size <= remainingBytes {
+                    retained += 1
+                    remainingBytes -= archive.size
+                } else {
+                    do { try manager.removeItem(at: archive.url) }
+                    catch { logger.error("Could not prune an old run history.") }
+                }
+            }
+        }
+    }
 
     private func read() -> [RunRecord] {
         guard let file = try? FileHandle(forReadingFrom: url) else { return [] }

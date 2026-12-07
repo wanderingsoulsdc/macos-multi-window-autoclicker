@@ -41,6 +41,7 @@ final class WorkspaceModel: ObservableObject {
     private var saveSubscription: AnyCancellable?
     private let changes = PassthroughSubject<Void, Never>()
     private var allowAutosave = true
+    private var historyNeedsPruning = false
     private let store: WorkspaceStore
 
     init() {
@@ -50,6 +51,7 @@ final class WorkspaceModel: ObservableObject {
         do {
             let document = try store.load()
             sessions = document.sessions.map { WindowSession(saved: $0) }; selectedSessionID = document.selectedID
+            pruneRunHistory()
         } catch {
             let session = WindowSession(saved: SavedSession())
             sessions = [session]; selectedSessionID = session.id
@@ -79,7 +81,13 @@ final class WorkspaceModel: ObservableObject {
         do {
             try store.save(WorkspaceDocument(sessions: sessions.map { SavedSession(id: $0.id, plan: $0.plan) }, selectedID: selectedSessionID))
             saveLabel = "已自动保存 · \(sessions.count) 个标签"
+            if historyNeedsPruning { pruneRunHistory() }
         } catch { saveLabel = "修改尚未保存" }
+    }
+    private func pruneRunHistory() {
+        historyNeedsPruning = false
+        guard let directory = WindowSession.historyDirectory else { return }
+        RunHistory.pruneArchives(in: directory, keeping: Set(sessions.map(\.id)))
     }
     func selectSession(_ id: UUID) {
         guard sessions.contains(where: { $0.id == id }), id != selectedSessionID else { return }
@@ -99,6 +107,7 @@ final class WorkspaceModel: ObservableObject {
         if id == selectedSessionID { cancelDragPlacement() }
         picker.cancel(); sessions[index].engine.shutdown(reason: "关闭标签", reportEnd: true)
         sessions.remove(at: index)
+        historyNeedsPruning = true
         if sessions.isEmpty {
             let session = WindowSession(saved: SavedSession())
             sessions = [session]
@@ -418,7 +427,7 @@ final class WorkspaceModel: ObservableObject {
     func shutdown() {
         picker.cancel()
         for session in sessions { session.engine.shutdown() }
-        RunHistory.flush()
         save()
+        RunHistory.flush()
     }
 }

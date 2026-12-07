@@ -4,6 +4,9 @@ import Foundation
 
 @MainActor
 final class WindowSession: ObservableObject, Identifiable {
+    static let historyDirectory = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first?
+        .appendingPathComponent("Logs/MacWindowClicker", isDirectory: true)
+
     let id: UUID
     @Published var plan: ClickPlan
     @Published var target: WindowTarget?
@@ -13,9 +16,7 @@ final class WindowSession: ObservableObject, Identifiable {
     let engine: RunEngine
     init(saved: SavedSession) {
         id = saved.id; plan = saved.plan; selectedPoint = saved.plan.points.first?.id
-        let logURL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("Logs/MacWindowClicker", isDirectory: true)
-            .appendingPathComponent(saved.id.uuidString + ".jsonl")
+        let logURL = Self.historyDirectory?.appendingPathComponent(saved.id.uuidString + ".jsonl")
         engine = RunEngine(history: logURL.map(RunHistory.init(url:)))
         engine.onEnd = { [weak self] end in
             guard let self else { return }

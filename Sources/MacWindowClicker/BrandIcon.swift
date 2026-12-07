@@ -1,96 +1,106 @@
 import AppKit
 
 enum BrandIcon {
-    private static let artboard = CGRect(x: 0, y: 0, width: 36, height: 36)
-    private static let teal = CGColor(red: 0.075, green: 0.455, blue: 0.373, alpha: 1)
-    private static let gold = CGColor(red: 1, green: 0.81, blue: 0.47, alpha: 1)
+    // Geometry in the coordinate space of the supplied Logo artwork, with Y measured downwards.
+    private static let canvas = CGRect(x: 0, y: 0, width: 1024, height: 1024)
+    private static let artwork = CGRect(x: 219, y: 206, width: 598, height: 596)
+    private static let window = CGPath(
+        roundedRect: CGRect(x: 219, y: 262, width: 540, height: 540),
+        cornerWidth: 96, cornerHeight: 96, transform: nil
+    )
+    private static let dot = CGRect(x: 325, y: 345, width: 54, height: 54)
+    private static let green = CGColor(red: 0, green: 222 / 255.0, blue: 106 / 255.0, alpha: 1)
+    private static let gold = CGColor(red: 241 / 255.0, green: 190 / 255.0, blue: 69 / 255.0, alpha: 1)
+    private static let yellow = CGColor(red: 1, green: 251 / 255.0, blue: 6 / 255.0, alpha: 1)
+    private static let white = CGColor(gray: 1, alpha: 1)
+    private static let black = CGColor(gray: 0, alpha: 1)
 
-    static let headerImage = NSImage(size: artboard.size, flipped: false) { bounds in
-        guard let context = NSGraphicsContext.current?.cgContext else { return false }
-        drawTile(in: bounds, context: context)
-        return true
-    }
+    private static let outline: CGPath = {
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: 451, y: 219))
+        path.addLine(to: CGPoint(x: 681, y: 219))
+        path.addCurve(to: CGPoint(x: 804, y: 342),
+                      control1: CGPoint(x: 749, y: 219), control2: CGPoint(x: 804, y: 274))
+        path.addLine(to: CGPoint(x: 804, y: 546))
+        return path
+    }()
+
+    private static let cursor: CGPath = {
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: 397, y: 408))
+        path.addLine(to: CGPoint(x: 626, y: 539))
+        path.addQuadCurve(to: CGPoint(x: 624, y: 555), control: CGPoint(x: 638, y: 549))
+        path.addLine(to: CGPoint(x: 552, y: 577))
+        path.addQuadCurve(to: CGPoint(x: 547, y: 590), control: CGPoint(x: 541, y: 581))
+        path.addLine(to: CGPoint(x: 611, y: 681))
+        path.addQuadCurve(to: CGPoint(x: 610, y: 695), control: CGPoint(x: 618, y: 690))
+        path.addLine(to: CGPoint(x: 584, y: 714))
+        path.addQuadCurve(to: CGPoint(x: 570, y: 712), control: CGPoint(x: 575, y: 720))
+        path.addLine(to: CGPoint(x: 505, y: 617))
+        path.addQuadCurve(to: CGPoint(x: 492, y: 615), control: CGPoint(x: 500, y: 608))
+        path.addLine(to: CGPoint(x: 445, y: 665))
+        path.addQuadCurve(to: CGPoint(x: 429, y: 661), control: CGPoint(x: 433, y: 675))
+        path.addLine(to: CGPoint(x: 384, y: 419))
+        path.addQuadCurve(to: CGPoint(x: 397, y: 408), control: CGPoint(x: 382, y: 403))
+        path.closeSubpath()
+        return path
+    }()
+
+    static let headerImage: NSImage = {
+        // Use the same original artwork included in the Dock and Finder icon.
+        if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+           let image = NSImage(contentsOf: url) { return image }
+        return NSImage(size: CGSize(width: 36, height: 36), flipped: false) { bounds in
+            guard let context = NSGraphicsContext.current?.cgContext else { return false }
+            draw(in: bounds, context: context, monochrome: false)
+            return true
+        }
+    }()
 
     static let menuBarImage: NSImage = {
         let image = NSImage(size: CGSize(width: 18, height: 18), flipped: false) { bounds in
             guard let context = NSGraphicsContext.current?.cgContext else { return false }
-            let scale = min(bounds.width, bounds.height) / 27
-            context.saveGState()
-            context.translateBy(x: bounds.midX - artboard.midX * scale, y: bounds.midY - artboard.midY * scale)
-            context.scaleBy(x: scale, y: scale)
-            drawMark(in: context, monochrome: true)
-            context.restoreGState()
+            draw(in: bounds.insetBy(dx: 1, dy: 1), context: context, monochrome: true)
             return true
         }
         image.isTemplate = true
         return image
     }()
 
-    static func appIcon(pixels: Int) -> CGImage? {
-        guard let context = CGContext(data: nil, width: pixels, height: pixels, bitsPerComponent: 8,
-                                      bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-        let margin = CGFloat(pixels) * 0.06
-        let bounds = CGRect(x: 0, y: 0, width: pixels, height: pixels).insetBy(dx: margin, dy: margin)
-        drawTile(in: bounds, context: context)
-        return context.makeImage()
-    }
-
-    private static func drawTile(in bounds: CGRect, context: CGContext) {
+    private static func draw(in bounds: CGRect, context: CGContext, monochrome: Bool) {
+        let source = monochrome ? artwork : canvas
+        let scale = min(bounds.width / source.width, bounds.height / source.height)
         context.saveGState()
-        context.translateBy(x: bounds.minX, y: bounds.minY)
-        context.scaleBy(x: bounds.width / artboard.width, y: bounds.height / artboard.height)
-        context.setFillColor(teal)
-        context.addPath(rounded(artboard, radius: 9))
-        context.fillPath()
-        drawMark(in: context, monochrome: false)
-        context.restoreGState()
-    }
+        context.translateBy(x: bounds.midX, y: bounds.midY)
+        context.scaleBy(x: scale, y: -scale)
+        context.translateBy(x: -source.midX, y: -source.midY)
 
-    private static func drawMark(in context: CGContext, monochrome: Bool) {
-        let back = CGRect(x: 13.4, y: 15.9, width: 15.6, height: 11.7)
-        let front = CGRect(x: 7.1, y: 9.7, width: 16.1, height: 12.4)
-        let dot = CGRect(x: 22.5, y: 8.1, width: 6.6, height: 6.6)
-        let color = monochrome ? CGColor(gray: 0, alpha: 1) : CGColor(gray: 1, alpha: 1)
-
-        context.saveGState()
-        if monochrome {
-            // Preserve a clear edge around the click point when the system tints the silhouette.
-            exclude(CGPath(ellipseIn: dot.insetBy(dx: -0.9, dy: -0.9), transform: nil), in: context)
+        if !monochrome {
+            context.setFillColor(white)
+            context.addPath(CGPath(roundedRect: canvas, cornerWidth: 190, cornerHeight: 190, transform: nil))
+            context.fillPath()
         }
-        context.saveGState()
-        exclude(rounded(front.insetBy(dx: -0.6, dy: -0.6), radius: 3.4), in: context)
-        context.setAlpha(monochrome ? 1 : 0.64)
-        strokeWindow(back, color: color, width: monochrome ? 1.8 : 1.45, in: context)
-        context.restoreGState()
-        strokeWindow(front, color: color, width: monochrome ? 1.8 : 1.6, in: context)
-        context.restoreGState()
-
-        context.setFillColor(monochrome ? color : gold)
-        context.fillEllipse(in: dot)
-    }
-
-    private static func strokeWindow(_ rect: CGRect, color: CGColor, width: CGFloat, in context: CGContext) {
-        context.setStrokeColor(color)
-        context.setLineWidth(width)
+        context.setStrokeColor(monochrome ? black : gold)
         context.setLineCap(.round)
-        context.addPath(rounded(rect, radius: 2.65))
+        context.setLineWidth(monochrome ? 39 : 26)
+        context.addPath(outline)
         context.strokePath()
-        context.setLineWidth(width * 0.78)
-        context.move(to: CGPoint(x: rect.minX + 2.6, y: rect.maxY - 3.55))
-        context.addLine(to: CGPoint(x: rect.maxX - 2.6, y: rect.maxY - 3.55))
-        context.strokePath()
-    }
 
-    private static func rounded(_ rect: CGRect, radius: CGFloat) -> CGPath {
-        CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
-    }
-
-    private static func exclude(_ shape: CGPath, in context: CGContext) {
-        let mask = CGMutablePath()
-        mask.addRect(artboard)
-        mask.addPath(shape)
-        context.addPath(mask)
-        context.clip(using: .evenOdd)
+        context.setFillColor(monochrome ? black : green)
+        context.addPath(window)
+        if monochrome {
+            // Keep the cursor and the gap around the dot legible after the system tints the image.
+            context.addPath(cursor)
+            context.addEllipse(in: dot.insetBy(dx: -24, dy: -24))
+            context.fillPath(using: .evenOdd)
+        } else {
+            context.fillPath()
+            context.setFillColor(white)
+            context.addPath(cursor)
+            context.fillPath()
+        }
+        context.setFillColor(monochrome ? black : yellow)
+        context.fillEllipse(in: dot)
+        context.restoreGState()
     }
 }

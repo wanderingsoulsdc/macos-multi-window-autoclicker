@@ -47,4 +47,37 @@ final class RunHistoryTests: XCTestCase {
         XCTAssertEqual(history.recent().count, 2)
         XCTAssertLessThan(try Data(contentsOf: url).count, 2_048)
     }
+
+    func testPruningKeepsActiveHistoriesAndOnlyRecentArchives() throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: directory) }
+
+        let activeID = UUID()
+        let active = directory.appendingPathComponent(activeID.uuidString + ".jsonl")
+        let unrelated = directory.appendingPathComponent("notes.jsonl")
+        let archives = (0..<15).map { _ in directory.appendingPathComponent(UUID().uuidString + ".jsonl") }
+        for (index, url) in ([active, unrelated] + archives).enumerated() {
+            try Data("fixture".utf8).write(to: url)
+            try manager.setAttributes([.modificationDate: Date(timeIntervalSinceReferenceDate: Double(index))],
+                                      ofItemAtPath: url.path)
+        }
+
+        let oversized = directory.appendingPathComponent(UUID().uuidString + ".jsonl")
+        try Data().write(to: oversized)
+        let file = try FileHandle(forWritingTo: oversized)
+        try file.truncate(atOffset: 11 * 1_048_576)
+        try file.close()
+
+        let latest = directory.appendingPathComponent(UUID().uuidString + ".jsonl")
+        RunHistory(url: latest).append(RunRecord(message: "刚关闭的标签", closesRun: true))
+        RunHistory.pruneArchives(in: directory, keeping: [activeID])
+        RunHistory.flush()
+
+        let actual = Set(try manager.contentsOfDirectory(atPath: directory.path))
+        let expected = Set(([active, unrelated, latest] + archives.suffix(9)).map(\.lastPathComponent))
+        XCTAssertEqual(actual, expected)
+        XCTAssertEqual(RunHistory(url: latest).recent().first?.message, "刚关闭的标签")
+    }
 }
