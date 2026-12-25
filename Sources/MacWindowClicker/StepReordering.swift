@@ -6,43 +6,62 @@ struct StepListDrag {
     let location: CGPoint
 }
 
+private enum StepListRowID: Hashable {
+    case item(UUID)
+    case branch(UUID, otherwise: Bool)
+
+    var blockID: UUID {
+        switch self {
+        case .item(let id), .branch(let id, _): return id
+        }
+    }
+}
+
 struct StepList: View {
     @ObservedObject var model: WorkspaceModel
     @ObservedObject var engine: RunEngine
     @State private var drag: StepListDrag?
-    @State private var frames: [UUID: CGRect] = [:]
+    @State private var frames: [StepListRowID: CGRect] = [:]
     @State private var collapsed: Set<UUID> = []
-    @State private var groupEditor: GroupEditorRequest?
+    @Binding var groupEditor: GroupEditorRequest?
     @Environment(\.colorScheme) private var scheme
     static let coordinateSpace = "execution-list"
 
+    private struct Row: Identifiable {
+        let block: ExecutionBlock
+        let depth: Int
+        let siblings: [ExecutionBlock]
+        var branch: Bool? = nil
+        var id: StepListRowID {
+            branch.map { .branch(block.id, otherwise: $0) } ?? .item(block.id)
+        }
+    }
+
     var body: some View {
         GeometryReader { viewport in
-            let blocks = model.plan.executionBlocks
-            let drop = drag.flatMap { destination(from: $0.stepID, at: $0.location, in: viewport.size) }
+            let rows = visibleRows(model.plan.executionBlocks)
+            let drop = drag.flatMap { destination(from: $0.stepID, at: $0.location, in: viewport.size, rows: rows) }
             ScrollViewReader { scroll in
                 ScrollView {
                     LazyVStack(spacing: 4) {
-                        ForEach(blocks) { block in
-                            if let group = block.group {
-                                VStack(spacing: 2) {
-                                    groupHeader(group, block: block, canMove: blocks.count > 1, size: viewport.size)
-                                    if !collapsed.contains(group.id) {
-                                        ForEach(Array(model.plan.points[block.indices].enumerated()), id: \.element.id) { offset, point in
-                                            let index = block.indices.lowerBound + offset
-                                            let id = point.id
-                                            tracked(id, drop: drop) { stepRow(at: index, size: viewport.size) }
-                                                .padding(.leading, 12).id(id)
-                                        }
+                        ForEach(rows) { row in
+                            tracked(row.id, drop: drop) {
+                                if let otherwise = row.branch {
+                                    branchHeader(row.block.id, otherwise: otherwise)
+                                } else {
+                                    let ends = model.plan.groupEndChoices(startingAt: row.block.id, maximumDepth: model.maximumLoopDepth,
+                                                                          in: row.siblings)
+                                    let conditionEnds = model.plan.groupEndChoices(
+                                        startingAt: row.block.id, maximumDepth: model.maximumLoopDepth, in: row.siblings, allowSingle: true)
+                                    if let group = row.block.group {
+                                        groupHeader(group, row: row, ends: ends, conditionEnds: conditionEnds, size: viewport.size)
+                                    } else {
+                                        stepRow(row, ends: ends, conditionEnds: conditionEnds, size: viewport.size)
                                     }
                                 }
-                                .background(.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 7))
-                                .modifier(StepFrame(id: group.id, marked: drop?.id == group.id && drag?.stepID != group.id, placement: drop?.placement))
-                            } else {
-                                tracked(block.id, drop: drop) {
-                                    stepRow(at: block.indices.lowerBound, size: viewport.size)
-                                }
                             }
+                            .padding(.leading, CGFloat(row.depth) * 12)
+                            .id(row.id)
                         }
                     }.padding(5)
                 }
@@ -56,88 +75,141 @@ struct StepList: View {
         .sheet(item: $groupEditor) { GroupEditor(model: model, request: $0) }
     }
 
-    private func stepRow(at index: Int, size: CGSize) -> some View {
+    private func visibleRows(_ blocks: [ExecutionBlock], depth: Int = 0) -> [Row] {
+        blocks.flatMap { block in
+            let row = Row(block: block, depth: depth, siblings: blocks)
+            guard !collapsed.contains(block.id) else { return [row] }
+            if let group = block.group, group.condition != nil {
+                var result = [row, Row(block: block, depth: depth + 1, siblings: [], branch: false)]
+                result += visibleRows(block.children, depth: depth + 2)
+                if group.hasOtherwise == true {
+                    result.append(Row(block: block, depth: depth + 1, siblings: [], branch: true))
+                    result += visibleRows(block.otherwiseChildren, depth: depth + 2)
+                }
+                return result
+            }
+            return [row] + visibleRows(block.children, depth: depth + 1)
+        }
+    }
+
+    private func stepRow(_ row: Row, ends: [ExecutionBlock], conditionEnds: [ExecutionBlock], size: CGSize) -> some View {
+        let index = row.block.indices.lowerBound
         let point = model.plan.points[index]
-        let create: (() -> Void)? = model.plan.groupEndChoices(startingAt: point.id).isEmpty ? nil : {
-            groupEditor = .create(point.id)
+        let create: (() -> Void)? = ends.isEmpty ? nil : { groupEditor = .create(row.block, ends: ends) }
+        let addCondition: (() -> Void)? = conditionEnds.isEmpty ? nil : {
+            groupEditor = .create(row.block, ends: conditionEnds, conditional: true)
         }
         return PointRow(model: model, engine: engine, point: point, index: index, drag: $drag,
-                        canReorder: model.canEdit && model.plan.points.count > 1, createGroup: create) { location in
+                        canReorder: model.canEdit && (model.plan.points.count > 1 || model.plan.groupSettings?.isEmpty == false), createGroup: create, createCondition: addCondition) { location in
             finishDrag(from: point.id, at: location, in: size)
         }
     }
 
-    private func groupHeader(_ group: LoopGroup, block: ExecutionBlock, canMove: Bool, size: CGSize) -> some View {
+    private func branchHeader(_ id: UUID, otherwise: Bool) -> some View {
+        HStack {
+            Text(otherwise ? "否则" : "成立").font(.caption.weight(.semibold))
+            Spacer()
+            Button("添加点击点", systemImage: "plus") { model.addPoint(in: id, otherwise: otherwise) }
+                .controlSize(.small)
+                .disabled(!model.canEdit || model.plan.points.count >= ClickPlan.maximumSteps)
+        }
+        .padding(.horizontal, 8).padding(.vertical, 4)
+        .background(.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 5))
+        .help("可把步骤或循环组拖到这个分支。")
+    }
+
+    private func groupHeader(_ group: LoopGroup, row: Row, ends: [ExecutionBlock],
+                             conditionEnds: [ExecutionBlock], size: CGSize) -> some View {
         let expanded = !collapsed.contains(group.id)
-        let active = model.plan.points[block.indices].contains { $0.id == engine.currentPoint }
+        let active = model.plan.points[row.block.indices].contains { $0.id == engine.currentPoint }
         return HStack(spacing: 6) {
             StepSortHandle(model: model, id: group.id, label: "拖拽排序\(group.title)",
-                           enabled: model.canEdit && canMove, drag: $drag,
+                           enabled: model.canEdit, drag: $drag,
                            endDrag: { finishDrag(from: group.id, at: $0, in: size) }) {
                 EmptyView()
             }
-            Button {
-                if expanded { collapsed.insert(group.id) } else { collapsed.remove(group.id) }
-            } label: {
-                HStack(spacing: 5) {
+            if let condition = group.condition {
+                Button {
+                    if expanded { collapsed.insert(group.id) } else { collapsed.remove(group.id) }
+                } label: {
                     Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.system(size: 8, weight: .semibold))
-                    Text(group.title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
-                    Spacer(minLength: 0)
-                    Text("×\(group.rounds)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                }.contentShape(Rectangle())
-            }.buttonStyle(.plain).accessibilityLabel("\(expanded ? "折叠" : "展开")\(group.title)，循环 \(group.rounds) 次")
+                        .frame(width: 18, height: 21).contentShape(Rectangle())
+                }.buttonStyle(.plain).accessibilityLabel(expanded ? "折叠条件分支" : "展开条件分支")
+                Button {
+                    groupEditor = .edit(group)
+                } label: {
+                    HStack {
+                        Text(group.title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                        Spacer(minLength: 0)
+                        Label(condition.title, systemImage: "arrow.triangle.branch").lineLimit(1)
+                            .font(.caption).foregroundStyle(.secondary)
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                    .help("点击设置判断条件")
+                    .accessibilityLabel("设置判断条件，\(group.title)，\(condition.title)")
+                    .disabled(!model.canEdit)
+            } else {
+                Button {
+                    if expanded { collapsed.insert(group.id) } else { collapsed.remove(group.id) }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.system(size: 8, weight: .semibold))
+                        Text(group.title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                        Spacer(minLength: 0)
+                        Text("×\(group.rounds)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                    .accessibilityLabel("\(expanded ? "折叠" : "展开")\(group.title)，循环 \(group.rounds) 次")
+            }
             Menu {
-                Button("编辑循环组…") { groupEditor = .edit(group) }
-                Button("解散循环组") { model.ungroup(group.id) }
+                Button(group.condition == nil ? "编辑循环组…" : "编辑判断条件…") { groupEditor = .edit(group) }
+                if !ends.isEmpty {
+                    Button("创建外层循环组…") { groupEditor = .create(row.block, ends: ends) }
+                }
+                if !conditionEnds.isEmpty {
+                    Button("添加外层判断条件…") { groupEditor = .create(row.block, ends: conditionEnds, conditional: true) }
+                }
+                Button(group.condition == nil ? "解散循环组" : "移除判断条件") { model.ungroup(group.id) }
             } label: { Image(systemName: "ellipsis").frame(width: 20, height: 20) }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 .accessibilityLabel("\(group.title)操作").disabled(!model.canEdit)
         }
         .padding(.horizontal, 8).padding(.vertical, 8)
-        .background(active ? WorkbenchPalette(scheme: scheme).selected : .clear, in: RoundedRectangle(cornerRadius: 7))
+        .background(active ? WorkbenchPalette(scheme: scheme).selected : .primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 7))
     }
 
-    private func tracked<V: View>(_ id: UUID, drop: (id: UUID, placement: ClickPlan.MovePlacement)?, @ViewBuilder content: () -> V) -> some View {
-        content().modifier(StepFrame(id: id, marked: drop?.id == id && drag?.stepID != id, placement: drop?.placement))
+    private func tracked<V: View>(_ id: StepListRowID, drop: (id: StepListRowID, placement: ClickPlan.MovePlacement)?, @ViewBuilder content: () -> V) -> some View {
+        content().modifier(StepFrame(id: id, marked: drop?.id == id && drag?.stepID != id.blockID, placement: drop?.placement))
     }
 
     private func finishDrag(from id: UUID, at location: CGPoint, in size: CGSize) {
         drag = nil
-        guard let target = destination(from: id, at: location, in: size) else { return }
-        model.movePoint(id, relativeTo: target.id, placement: target.placement)
+        let rows = visibleRows(model.plan.executionBlocks)
+        guard let target = destination(from: id, at: location, in: size, rows: rows) else { return }
+        model.movePoint(id, relativeTo: target.id.blockID, placement: target.placement)
     }
 
-    private func destination(from id: UUID, at location: CGPoint, in size: CGSize) -> (id: UUID, placement: ClickPlan.MovePlacement)? {
+    private func destination(from id: UUID, at location: CGPoint, in size: CGSize,
+                             rows: [Row]) -> (id: StepListRowID, placement: ClickPlan.MovePlacement)? {
         let viewport = CGRect(origin: .zero, size: size)
         guard model.canEdit, viewport.contains(location) else { return nil }
-        let blocks = model.plan.executionBlocks
-        let movingStep = model.plan.points.contains { $0.id == id }
-        let candidates = blocks.compactMap { block -> (ExecutionBlock, CGRect)? in
-            let key = block.id
-            guard let frame = frames[key], frame.intersects(viewport) else { return nil }
-            return (block, frame)
+        let candidates = rows.compactMap { row -> (Row, CGRect)? in
+            guard let frame = frames[row.id], frame.intersects(viewport) else { return nil }
+            return (row, frame)
         }
-        if let (block, frame) = candidates.first(where: { $0.1.contains(location) }) {
-            if movingStep, let group = block.group {
-                // The thin top and bottom edges still let a step sit outside the group.
-                if location.y < frame.minY + 4 { return (group.id, .before) }
-                if location.y >= frame.maxY - 4 { return (group.id, .after) }
-                if !collapsed.contains(group.id) {
-                    let rows = model.plan.points[block.indices].compactMap { point -> (UUID, CGRect)? in
-                        frames[point.id].map { (point.id, $0) }
-                    }
-                    if let first = rows.first, location.y >= first.1.minY,
-                       let row = rows.min(by: { abs($0.1.midY - location.y) < abs($1.1.midY - location.y) }) {
-                        return (row.0, location.y < row.1.midY ? .before : .after)
-                    }
-                }
-                return (group.id, .inside)
+        if let (row, frame) = candidates.first(where: { $0.1.minY <= location.y && location.y < $0.1.maxY }) {
+            guard row.block.id != id else { return nil }
+            if let otherwise = row.branch { return (row.id, otherwise ? .otherwise : .inside) }
+            if row.block.group != nil {
+                if location.y < frame.minY + 6 { return (row.id, .before) }
+                if location.y >= frame.maxY - 6 { return (row.id, .after) }
+                return (row.id, .inside)
             }
-            return (block.id, location.y < frame.midY ? .before : .after)
+            return (row.id, location.y < frame.midY ? .before : .after)
         }
-        let boundaries = candidates.flatMap { block, frame in
-            [(block.id, ClickPlan.MovePlacement.before, frame.minY),
-             (block.id, ClickPlan.MovePlacement.after, frame.maxY)]
+        let boundaries = candidates.flatMap { row, frame -> [(StepListRowID, ClickPlan.MovePlacement, CGFloat)] in
+            if let otherwise = row.branch { return [(row.id, otherwise ? .otherwise : .inside, frame.midY)] }
+            return [(row.id, .before, frame.minY), (row.id, .after, frame.maxY)]
         }
         return boundaries.min { abs($0.2 - location.y) < abs($1.2 - location.y) }.map { ($0.0, $0.1) }
     }
@@ -155,15 +227,7 @@ struct StepList: View {
         guard direction != 0 else { return }
         let viewport = CGRect(origin: .zero, size: size)
         while !Task.isCancelled && scrollDirection(in: size) == direction {
-            guard let drag else { return }
-            let blocks = model.plan.executionBlocks
-            let movingStep = model.plan.points.contains { $0.id == drag.stepID }
-            let ids = blocks.flatMap { block -> [UUID] in
-                if movingStep, let group = block.group, !collapsed.contains(group.id) {
-                    return [block.id] + model.plan.points[block.indices].map(\.id)
-                }
-                return [block.id]
-            }
+            let ids = visibleRows(model.plan.executionBlocks).map(\.id)
             let visible = ids.indices.filter { frames[ids[$0]]?.intersects(viewport) == true }
             guard let edge = direction < 0 ? visible.first : visible.last,
                   ids.indices.contains(edge + direction) else { return }
@@ -198,7 +262,7 @@ struct StepSortHandle<Content: View>: View {
                 .onChange(of: dragging) { _, active in
                     if !active, drag?.stepID == id { drag = nil }
                 }
-                .help("拖动手柄调整顺序。将步骤拖到循环组标题，可加入组尾。")
+                .help("拖动手柄调整顺序。将步骤或循环组拖到另一个组的标题中间，可加入组尾。")
                 .accessibilityElement(children: .ignore).accessibilityLabel(label)
                 .accessibilityAdjustableAction { direction in
                     switch direction {
@@ -212,7 +276,7 @@ struct StepSortHandle<Content: View>: View {
 }
 
 private struct StepFrame: ViewModifier {
-    let id: UUID
+    let id: StepListRowID
     let marked: Bool
     let placement: ClickPlan.MovePlacement?
     @Environment(\.colorScheme) private var scheme
@@ -225,7 +289,7 @@ private struct StepFrame: ViewModifier {
             }
         }.overlay(alignment: placement == .after ? .bottom : .top) {
             if marked {
-                if placement == .inside {
+                if placement == .inside || placement == .otherwise {
                     RoundedRectangle(cornerRadius: 7).fill(accent.opacity(0.12))
                         .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(accent, lineWidth: 2))
                         .allowsHitTesting(false).accessibilityHidden(true)
@@ -238,8 +302,8 @@ private struct StepFrame: ViewModifier {
 }
 
 private struct StepFrames: PreferenceKey {
-    static let defaultValue: [UUID: CGRect] = [:]
-    static func reduce(value: inout [UUID: CGRect], nextValue: () -> [UUID: CGRect]) {
+    static let defaultValue: [StepListRowID: CGRect] = [:]
+    static func reduce(value: inout [StepListRowID: CGRect], nextValue: () -> [StepListRowID: CGRect]) {
         value.merge(nextValue()) { _, new in new }
     }
 }

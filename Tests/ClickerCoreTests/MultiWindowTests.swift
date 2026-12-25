@@ -2,6 +2,34 @@ import XCTest
 @testable import ClickerCore
 
 final class MultiWindowTests: XCTestCase {
+    func testReconnectIsOptInAndSavedPerWindow() throws {
+        var plan = ClickPlan()
+        plan.windowCoordinates = true
+        plan.points = [ClickPoint()]
+        let oldPlan = try JSONDecoder().decode(ClickPlan.self, from: JSONEncoder().encode(plan))
+        XCTAssertNil(oldPlan.reconnectSeconds)
+        XCTAssertNil(oldPlan.reconnectDelaySeconds)
+        plan.reconnectDelaySeconds = 5
+        plan.reconnectSeconds = ClickPlan.defaultReconnectSeconds
+        let restored = try JSONDecoder().decode(ClickPlan.self, from: JSONEncoder().encode(plan))
+        XCTAssertEqual(restored.reconnectSeconds, 30)
+        XCTAssertEqual(restored.reconnectDelaySeconds, 5)
+        for delay in [-1, 3601] {
+            plan.reconnectDelaySeconds = delay
+            XCTAssertThrowsError(try plan.validate())
+        }
+        plan.reconnectDelaySeconds = 0
+        XCTAssertNoThrow(try plan.validate())
+        XCTAssertNoThrow(try restored.validateForRun())
+        for seconds in [0, 3601] {
+            plan.reconnectSeconds = seconds
+            XCTAssertThrowsError(try plan.validate())
+        }
+        plan.reconnectSeconds = 30
+        plan.windowCoordinates = false
+        XCTAssertThrowsError(try plan.validate())
+    }
+
     func testLegacyMigrationAndIndependentTabsRoundTripWithoutChangingLegacy() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

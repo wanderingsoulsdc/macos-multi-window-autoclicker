@@ -70,7 +70,7 @@ struct CompactWindowView: View {
     private var detail: String? {
         if engine.state != .idle { return engine.detail }
         if model.plan.windowCoordinates && model.target == nil { return "请展开界面并绑定目标窗口。" }
-        if model.plan.activePoints.isEmpty { return "请展开界面并添加或启用步骤。" }
+        if model.plan.runnableBlocks.isEmpty { return "请展开界面并添加或启用步骤。" }
         return nil
     }
 }
@@ -104,7 +104,7 @@ struct RunControls: View {
                 Button(startTitle, systemImage: model.plan.startMode == .scheduled ? "clock" : "play.fill") { model.start() }
                     .buttonStyle(.borderedProminent)
                     .tint(palette.action)
-                    .disabled(model.dragPlacement != nil || model.plan.activePoints.isEmpty || (model.plan.windowCoordinates && model.target == nil))
+                    .disabled(model.dragPlacement != nil || model.plan.runnableBlocks.isEmpty || (model.plan.windowCoordinates && model.target == nil))
             }
         }
     }

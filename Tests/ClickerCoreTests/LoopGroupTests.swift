@@ -2,6 +2,84 @@ import XCTest
 @testable import ClickerCore
 
 final class LoopGroupTests: XCTestCase {
+    func testGroupIntervalRoundTripAndLastCycle() throws {
+        var plan = ClickPlan()
+        plan.points = [ClickPoint(), ClickPoint()]
+        let id = try plan.createGroup(start: plan.points[0].id, end: plan.points[1].id, name: "循环组", rounds: 4)
+        XCTAssertNil(plan.groupSettings?.first?.roundInterval)
+        let interval = RoundInterval(minimum: 1, everyRounds: 2)
+        try plan.editGroup(id, name: "循环组", rounds: 4, roundInterval: interval)
+        XCTAssertEqual(plan.version, 8)
+        let restored = try JSONDecoder().decode(ClickPlan.self, from: JSONEncoder().encode(plan))
+        try restored.validateForRun()
+        let group = try XCTUnwrap(restored.groupSettings?.first)
+        XCTAssertEqual(group.roundInterval, interval)
+        XCTAssertEqual(try (1...4).map { try group.delayAfterRound($0) }, [0, 1, 0, 0])
+        XCTAssertThrowsError(try plan.editGroup(id, name: "循环组", rounds: 4, roundInterval: RoundInterval(minimum: -1)))
+        XCTAssertEqual(plan, restored)
+        try plan.editGroup(id, name: "循环组", rounds: 4, roundInterval: nil)
+        XCTAssertEqual(plan.version, 3)
+    }
+
+    func testNestedCountsAndCompatibility() throws {
+        var plan = ClickPlan()
+        plan.points = [ClickPoint(name: "A"), ClickPoint(name: "B", count: 2),
+                       ClickPoint(name: "跳过", count: 50, enabled: false),
+                       ClickPoint(name: "C"), ClickPoint(name: "D")]
+        let outer = try plan.createGroup(start: plan.points[0].id, end: plan.points[3].id, name: "外层", rounds: 10)
+        let inner = try plan.createGroup(start: plan.points[1].id, end: plan.points[2].id, name: "内层",
+                                         rounds: 3, maximumDepth: 2)
+        XCTAssertEqual(plan.version, 7)
+        XCTAssertEqual(plan.executionBlocks.first?.children[1].group?.id, inner)
+        XCTAssertEqual(plan.executionBlocks.first?.children[1].group?.parentID, outer)
+        XCTAssertEqual(plan.clicksPerRound, 81)
+        XCTAssertThrowsError(try plan.createGroup(start: plan.points[1].id, end: plan.points[2].id,
+                                                  name: "超限", rounds: 2, maximumDepth: 2))
+        plan.roundInterval = RoundInterval(minimum: 2, everyRounds: 3)
+        let restored = try JSONDecoder().decode(ClickPlan.self, from: JSONEncoder().encode(plan))
+        try restored.validateForRun()
+        XCTAssertEqual(restored, plan)
+
+        plan.ungroup(outer)
+        XCTAssertEqual(plan.points.map(\.groupID), [nil, inner, inner, nil, nil])
+        XCTAssertNil(plan.groupSettings?.first?.parentID)
+        XCTAssertEqual(plan.version, 6)
+        try plan.validate()
+    }
+
+    func testMoveGroupIntoGroupAndPruneEmptyAncestors() throws {
+        var plan = ClickPlan()
+        let a = ClickPoint(), b = ClickPoint(), c = ClickPoint(), d = ClickPoint()
+        plan.points = [a, b, c, d]
+        let inner = try plan.createGroup(start: a.id, end: b.id, name: "内层", rounds: 3)
+        let outer = try plan.createGroup(start: c.id, end: d.id, name: "外层", rounds: 2)
+        XCTAssertTrue(plan.moveStep(inner, relativeTo: outer, placement: .inside, maximumDepth: 2))
+        XCTAssertEqual(plan.executionBlocks.first?.children.map(\.id), [c.id, d.id, inner])
+        XCTAssertFalse(plan.moveStep(outer, relativeTo: inner, placement: .inside, maximumDepth: 8))
+        XCTAssertEqual(plan.clicksPerRound, 16)
+        plan.points.removeAll { $0.id == c.id || $0.id == d.id }
+        XCTAssertEqual(plan.executionBlocks.first?.id, outer)
+        XCTAssertEqual(plan.executionBlocks.first?.children.first?.id, inner)
+        XCTAssertEqual(plan.clicksPerRound, 12)
+        try plan.validate()
+        plan.points = []
+        XCTAssertNil(plan.groupSettings)
+    }
+
+    func testCanWrapAnExistingGroupWithFollowingStep() throws {
+        var plan = ClickPlan()
+        let a = ClickPoint(), b = ClickPoint(), c = ClickPoint()
+        plan.points = [a, b, c]
+        let inner = try plan.createGroup(start: a.id, end: b.id, name: "内层", rounds: 10)
+        let outer = try plan.createGroup(start: inner, end: c.id, name: "外层", rounds: 2, maximumDepth: 2)
+        XCTAssertEqual(plan.executionBlocks.map(\.id), [outer])
+        XCTAssertEqual(plan.executionBlocks[0].children.map(\.id), [inner, c.id])
+        XCTAssertEqual(plan.clicksPerRound, 42)
+        try plan.validate()
+        plan.groupSettings?[0].parentID = inner
+        XCTAssertThrowsError(try plan.validate())
+    }
+
     func testCountsAndRoundTripWithDisabledGroupMember() throws {
         var plan = ClickPlan()
         let before = ClickPoint(name: "入口"), first = ClickPoint(name: "组A", count: 2)

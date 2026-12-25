@@ -4,8 +4,8 @@ import ApplicationServices
 import ClickerCore
 
 enum RunState: Equatable {
-    case idle, scheduled, waiting, countdown, running, paused, stopping, finished, stopped, failed
-    var busy: Bool { [.scheduled, .waiting, .countdown, .running, .paused, .stopping].contains(self) }
+    case idle, scheduled, waiting, countdown, running, reconnecting, paused, stopping, finished, stopped, failed
+    var busy: Bool { [.scheduled, .waiting, .countdown, .running, .reconnecting, .paused, .stopping].contains(self) }
     var title: String {
         switch self {
         case .idle: return "准备就绪"
@@ -13,6 +13,7 @@ enum RunState: Equatable {
         case .waiting: return "等待前台任务"
         case .countdown: return "即将开始"
         case .running: return "正在运行"
+        case .reconnecting: return "等待窗口重连"
         case .paused: return "已暂停"
         case .stopping: return "正在停止"
         case .finished: return "发送已结束"
@@ -39,6 +40,7 @@ final class RunEngine: ObservableObject {
     @Published private(set) var countdown: Double = 0
     @Published private(set) var scheduledDate: Date?
     @Published private(set) var logs: [RunRecord] = []
+    var onReconnect: ((WindowTarget) -> Bool)?
     var onEnd: ((RunEnd) -> Void)?
     private let history: RunHistory?
     private var task: Task<Void, Never>?
@@ -53,7 +55,7 @@ final class RunEngine: ObservableObject {
     var backgroundAvailable: Bool { emitter.backgroundAvailable }
     var statusTitle: String { state == .paused && dragging ? "本次拖动结束后暂停" : state.title }
     var countdownText: String? {
-        guard state == .countdown || (state == .paused && countdown > 0) else { return nil }
+        guard state == .countdown || state == .reconnecting || (state == .paused && countdown > 0) else { return nil }
         let seconds = Int(ceil(countdown))
         if seconds < 60 { return "\(seconds) 秒" }
         return String(format: "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
@@ -85,14 +87,25 @@ final class RunEngine: ObservableObject {
             try plan.validateForRun()
             timing = try plan.launchTiming()
             guard plan.windowCoordinates == (target != nil) else { throw PlanError.message("请先选择目标窗口。") }
+            if plan.reconnectSeconds != nil, let target,
+               target.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                throw PlanError.message("无法读取窗口标题，请检查录屏权限或关闭自动重连。")
+            }
             if plan.mode != .foreground && !emitter.backgroundAvailable { throw PlanError.message("本系统未提供后台窗口接口，请手动选择其他模式。") }
             guard AXIsProcessTrusted(), CGPreflightPostEventAccess() else { throw PlanError.message("请先开启辅助功能权限；如果刚授权，请退出并重新打开本应用。") }
-            for point in plan.activePoints {
+            let points = plan.runnablePoints
+            if let target, plan.conditions.isEmpty, points.contains(where: { $0.imageClick == nil }) {
+                _ = try WindowCatalog.resolve(target)
+            }
+            if plan.runnableBlocks.contains(where: \.containsImageCondition), !CGPreflightScreenCaptureAccess() {
+                throw PlanError.message("图片判断条件需要屏幕录制权限，请在「设置」中检查权限。")
+            }
+            for point in points {
                 if let config = point.imageClick {
                     guard CGPreflightScreenCaptureAccess() else { throw PlanError.message("找图需要屏幕录制权限，请在「设置」中检查权限。") }
                     _ = try ImageMatcher(config)
-                } else {
-                    _ = try resolve(point: point, target: target, initialSize: target?.frame.size)
+                } else if target == nil {
+                    _ = try resolve(point: point, target: nil)
                 }
             }
         } catch {
@@ -100,10 +113,6 @@ final class RunEngine: ObservableObject {
             note("启动失败 · \(detail)", closesRun: true)
             onEnd?(RunEnd(title: "任务未启动", sent: 0, reason: detail))
             return
-        }
-        let batches = plan.executionBlocks.compactMap { block -> (group: LoopGroup?, enabledIndices: [Int])? in
-            let indices = block.indices.filter { plan.points[$0].enabled }
-            return indices.isEmpty ? nil : (block.group, indices)
         }
         sent = 0; total = plan.totalClicks; currentRound = 0; currentPoint = nil
         lastStep = nil; closingRun = false; stopSource = nil
@@ -122,54 +131,42 @@ final class RunEngine: ObservableObject {
             detail = "预约开始时间：\(date.formatted(date: .abbreviated, time: .standard))"
             note(detail)
         }
+        let initialWindows = plan.reconnectSeconds == nil ? [] : WindowCatalog.list(matchingApplication: target)
         task = Task { @MainActor [weak self] in
             guard let self = self else { return }
-            let reservation = UUID()
-            defer { if plan.mode == .foreground { ForegroundQueue.shared.release(reservation) } }
             do {
                 try await self.checkpoint()
                 if case .at(let date) = timing {
                     try await self.wait(until: date)
                     self.scheduledDate = nil
-                    for point in plan.activePoints where point.imageClick == nil {
-                        _ = try self.resolve(point: point, target: target, initialSize: target?.frame.size)
-                    }
                 }
-                if plan.mode == .foreground {
-                    self.state = .waiting
-                    self.detail = "等待前台任务。"
-                    try await ForegroundQueue.shared.acquire(reservation)
-                    try await self.checkpoint()
-                    self.countdown = delay
-                    self.state = delay > 0 ? .countdown : .running
-                    self.detail = "已轮到此任务，请将目标窗口置于前台。"
-                }
-                try await self.wait(delay, isCountdown: true)
-                self.countdown = 0
-                self.state = .running
-                self.note("开始：\(plan.mode.title(includesDrag: plan.includesDrag))，\(plan.repeatForever ? "持续循环" : "\(plan.rounds) 轮")。")
-                var round = 1
-                while plan.repeatForever || round <= plan.rounds {
-                    self.currentRound = round
-                    for batch in batches {
-                        for cycle in 1...(batch.group?.rounds ?? 1) {
-                            let groupProgress = batch.group.map { " · \($0.title) \(cycle)/\($0.rounds)" } ?? ""
-                            for index in batch.enabledIndices {
-                                let point = plan.points[index]
-                                try await self.executeStep(point, target: target, mode: plan.mode,
-                                                           context: "第 \(round) 轮\(groupProgress) · \(point.displayName(at: index))")
-                            }
+                var activeTarget = target
+                var restarting = false
+                var existingWindows = initialWindows
+                while true {
+                    do {
+                        if restarting, let seconds = plan.reconnectDelaySeconds, seconds > 0 {
+                            self.countdown = Double(seconds)
+                            self.state = .countdown
+                            self.detail = "窗口已重连，等待 \(seconds) 秒后从第 1 轮开始。"
+                            self.note(self.detail)
+                            try await self.wait(Double(seconds), isCountdown: true, monitoring: activeTarget)
+                            self.countdown = 0
                         }
+                        try await self.runRounds(plan, target: activeTarget, delay: restarting ? 0 : delay)
+                        break
+                    } catch {
+                        try Task.checkCancellation()
+                        guard let lost = activeTarget, let seconds = plan.reconnectSeconds else { throw error }
+                        activeTarget = try await self.reconnect(lost, seconds: seconds, excluding: existingWindows,
+                                                                after: error)
+                        existingWindows = WindowCatalog.list(matchingApplication: activeTarget)
+                        restarting = true
+                        self.note("窗口已重连 · 此前已发送 \(self.sent) 次，从第 1 轮开头重新执行。")
+                        self.sent = 0
+                        self.currentRound = 0
+                        self.lastStep = nil
                     }
-                    let interval = try plan.delayAfterRound(round)
-                    if interval > 0 {
-                        let seconds = interval.formatted(.number.precision(.fractionLength(0...2)))
-                        self.currentPoint = nil
-                        self.detail = "第 \(round) 轮完成 · 等待 \(seconds) 秒后开始下一轮。"
-                        self.note(self.detail)
-                        try await self.wait(interval)
-                    }
-                    round += 1
                 }
                 self.state = .finished
                 self.detail = "已发送 \(self.sent) 次，请在目标软件中确认效果。"
@@ -197,26 +194,224 @@ final class RunEngine: ObservableObject {
         }
     }
 
-    private func executeStep(_ point: ClickPoint, target: WindowTarget?, mode: ClickMode, context: String) async throws {
+    private func reconnect(_ target: WindowTarget, seconds: Int,
+                           excluding existingWindows: [WindowTarget], after failure: Error) async throws -> WindowTarget {
+        try await checkpoint()
+        let clock = ContinuousClock()
+        let timeout = Duration.seconds(seconds)
+        var remaining = timeout
+        state = .reconnecting
+        currentPoint = nil
+        var closed = false
+        var previous: WindowTarget?
+        while remaining > .zero {
+            try await checkpoint()
+            let start = clock.now
+            let pause = pauseSequence
+            let displaySeconds = Double(remaining.components.seconds) + (remaining.components.attoseconds > 0 ? 1 : 0)
+            if countdown != displaySeconds { countdown = displaySeconds }
+            // Closing animations can change screenshot geometry before the old ID disappears.
+            if !closed {
+                if WindowCatalog.isClosed(target) {
+                    closed = true
+                    detail = "等待「\(target.title)」重新打开，重连后从头执行。"
+                    note("已确认原窗口关闭 · 等待重连（总限时 \(seconds) 秒）。")
+                } else {
+                    if remaining == timeout {
+                        detail = "正在复查原窗口状态。"
+                        note("\(detail) · \(failure.localizedDescription)")
+                    }
+                    // A healthy original window means this was an unrelated error.
+                    if timeout - remaining >= .seconds(1),
+                       (try? WindowCatalog.resolve(target)) != nil {
+                        throw failure
+                    }
+                    try await clock.sleep(for: min(.milliseconds(100), remaining))
+                    remaining -= start.duration(to: clock.now)
+                    continue
+                }
+            }
+            let windows = await Task.detached {
+                WindowCatalog.list(includeTitles: true, matchingApplication: target)
+            }.value
+            try Task.checkCancellation()
+            if pause != pauseSequence { previous = nil; continue }
+            let candidate = WindowCatalog.replacement(for: target, in: windows, excluding: existingWindows)
+            // Require two snapshots so the replacement has a chance to settle.
+            if let candidate, previous?.isSameWindow(as: candidate) == true,
+               previous?.frame.size == candidate.frame.size,
+               let current = try? WindowCatalog.resolve(candidate),
+               current.frame.size == candidate.frame.size,
+               start.duration(to: clock.now) < remaining, onReconnect?(current) == true {
+                countdown = 0
+                state = .running
+                return current
+            }
+            previous = candidate
+            let elapsed = start.duration(to: clock.now)
+            if elapsed >= remaining { break }
+            try await clock.sleep(for: min(.milliseconds(250), remaining - elapsed))
+            remaining -= start.duration(to: clock.now)
+        }
+        guard closed else { throw failure }
+        throw PlanError.message("重连超时 · \(seconds) 秒内未找到同一应用中唯一可用的同名窗口。")
+    }
+
+    private func runRounds(_ plan: ClickPlan, target: WindowTarget?, delay: Double) async throws {
+        let reservation = UUID()
+        defer { if plan.mode == .foreground { ForegroundQueue.shared.release(reservation) } }
+        if plan.startMode == .scheduled {
+            if let target {
+                _ = try WindowCatalog.resolve(target)
+            } else {
+                for point in plan.runnablePoints where point.imageClick == nil {
+                    _ = try resolve(point: point, target: nil)
+                }
+            }
+        }
+        if plan.mode == .foreground {
+            state = .waiting
+            detail = "等待前台任务。"
+            try await ForegroundQueue.shared.acquire(reservation)
+            try await checkpoint()
+            countdown = delay
+            state = delay > 0 ? .countdown : .running
+            detail = "已轮到此任务，请将目标窗口置于前台。"
+        }
+        let monitoredWindow = plan.reconnectSeconds == nil ? nil : target
+        try await wait(delay, isCountdown: true, monitoring: monitoredWindow)
+        countdown = 0
+        state = .running
+        note("开始：\(plan.mode.title(includesDrag: plan.includesDrag))，\(plan.repeatForever ? "持续循环" : "\(plan.rounds) 轮")。")
+        let blocks = plan.runnableBlocks
+        var round = 1
+        while plan.repeatForever || round <= plan.rounds {
+            currentRound = round
+            try await executeBlocks(blocks, plan: plan, target: target, context: "第 \(round) 轮")
+            try await waitBetweenRounds(try plan.delayAfterRound(round), context: "第 \(round) 轮",
+                                        next: "下一轮", monitoring: monitoredWindow)
+            round += 1
+        }
+    }
+
+    private func executeBlocks(_ blocks: [ExecutionBlock], plan: ClickPlan, target: WindowTarget?,
+                               context: String) async throws {
+        for block in blocks {
+            if let group = block.group {
+                if let condition = group.condition {
+                    currentPoint = nil
+                    lastStep = context + " · " + group.title
+                    detail = context + " · 正在判断「\(condition.title)」"
+                    let matches = try await evaluate(condition, target: target)
+                    let branch = matches ? block.children : block.otherwiseChildren
+                    let branchName = matches ? "成立" : "否则"
+                    let outcome = branch.isEmpty ? "分支为空，继续下一项。" : "执行「\(branchName)」分支。"
+                    detail = context + " · 「\(condition.title)」" + (matches ? "成立，" : "未满足，") + outcome
+                    if !matches || currentRound == 1 { note(detail) }
+                    try await executeBlocks(branch, plan: plan, target: target,
+                                            context: context + " · " + group.title + " · " + branchName)
+                    continue
+                }
+                for cycle in 1...group.rounds {
+                    let groupContext = context + " · \(group.title) \(cycle)/\(group.rounds)"
+                    try await executeBlocks(block.children, plan: plan, target: target, context: groupContext)
+                    try await waitBetweenRounds(try group.delayAfterRound(cycle), context: groupContext,
+                                                next: "下一次组内循环", monitoring: plan.reconnectSeconds == nil ? nil : target)
+                }
+            } else {
+                let index = block.indices.lowerBound
+                let point = plan.points[index]
+                try await executeStep(point, target: target, plan: plan,
+                                      context: context + " · " + point.displayName(at: index))
+            }
+        }
+    }
+
+    private func evaluate(_ condition: ExecutionCondition, target: WindowTarget?) async throws -> Bool {
+        try await checkpoint()
+        let seconds: Double
+        let matcher: ImageMatcher?
+        switch condition {
+        case .windowSize(_, _, let timeout):
+            seconds = Double(timeout)
+            matcher = nil
+        case .imageFound(let sample):
+            seconds = sample.timeout
+            matcher = try ImageMatcher(sample)
+        case .taskRound, .everyTaskRounds:
+            return condition.matchesTaskRound(currentRound)
+        }
+        guard let target else { return false }
+        let clock = ContinuousClock()
+        var remaining = Duration.seconds(seconds)
+        repeat {
+            try await checkpoint()
+            let started = clock.now
+            let pause = pauseSequence
+            if let matcher {
+                do {
+                    let preview = try await ImageRecognition.capture(target)
+                    let match = try await ImageRecognition.match(matcher, in: preview)
+                    try Task.checkCancellation()
+                    if pause != pauseSequence { continue }
+                    if case .found = match, try WindowCatalog.resolve(target).frame.size == preview.logicalSize { return true }
+                } catch is CaptureSizeChanged {
+                    // A frame captured during a resize cannot establish an image match.
+                }
+            } else if condition.matchesWindowSize(try WindowCatalog.resolve(target).frame.size) {
+                return true
+            }
+            if pause != pauseSequence { continue }
+            remaining -= started.duration(to: clock.now)
+            guard remaining > .zero else { return false }
+            let beforeSleep = clock.now
+            try await clock.sleep(for: min(remaining, .milliseconds(200)))
+            if pause == pauseSequence { remaining -= beforeSleep.duration(to: clock.now) }
+        } while remaining > .zero
+        return false
+    }
+
+    private func waitBetweenRounds(_ interval: Double, context: String, next: String,
+                                   monitoring target: WindowTarget?) async throws {
+        guard interval > 0 else { return }
+        let seconds = interval.formatted(.number.precision(.fractionLength(0...2)))
+        currentPoint = nil
+        detail = "\(context) 完成 · 等待 \(seconds) 秒后开始\(next)。"
+        note(detail)
+        try await wait(interval, monitoring: target)
+    }
+
+    private func executeStep(_ point: ClickPoint, target: WindowTarget?, plan: ClickPlan, context: String) async throws {
+        let mode = plan.mode
         let matcher = try point.imageClick.map(ImageMatcher.init)
         for repetition in 1...point.count {
             let stepDetail = "\(context) · \(repetition)/\(point.count)"
             lastStep = stepDetail
-            if let matcher, let config = point.imageClick, let target {
-                guard try await executeImage(point, matcher: matcher, config: config, target: target,
-                                             mode: mode, stepDetail: stepDetail) else { break }
-            } else {
-                try await execute(point, target: target, mode: mode, stepDetail: stepDetail)
+            do {
+                if let matcher, let config = point.imageClick, let target {
+                    guard try await executeImage(point, matcher: matcher, config: config, target: target,
+                                                 mode: mode, stepDetail: stepDetail) else { break }
+                } else {
+                    try await execute(point, target: target, mode: mode, stepDetail: stepDetail)
+                }
+            } catch is WindowPointOutOfBounds {
+                detail = stepDetail + " · 操作点超出当前窗口，已跳过此步骤。"
+                note(detail)
+                break
+            } catch is DragSizeChanged {
+                detail = stepDetail + " · 窗口在拖动中改变大小，已松开鼠标并跳过此步骤。"
+                note(detail)
+                break
             }
             if sent < Int.max { sent += 1 }
             if repetition == point.count || repetition.isMultiple(of: 50) { note(stepDetail + "，已发送。") }
-            try await wait(point.interval)
+            try await wait(point.interval, monitoring: plan.reconnectSeconds == nil ? nil : target)
         }
     }
 
     func togglePause() {
         if state == .paused { state = resumeState; note("继续运行。") }
-        else if state == .running || state == .countdown || state == .waiting || state == .scheduled {
+        else if state == .running || state == .countdown || state == .waiting || state == .scheduled || state == .reconnecting {
             pauseSequence &+= 1
             resumeState = state
             state = .paused
@@ -253,13 +448,18 @@ final class RunEngine: ObservableObject {
             try await Task.sleep(for: .seconds(min(1, remaining)))
         }
     }
-    private func wait(_ seconds: Double, isCountdown: Bool = false) async throws {
+    private func wait(_ seconds: Double, isCountdown: Bool = false, monitoring target: WindowTarget? = nil) async throws {
+        var nextCheck = ContinuousClock.now.advanced(by: .milliseconds(500))
         var remaining = seconds
         while remaining > 0 {
             try await checkpoint()
             let start = ProcessInfo.processInfo.systemUptime
             try await Task.sleep(nanoseconds: UInt64(min(0.05, remaining) * 1_000_000_000))
             if state != .paused { remaining -= ProcessInfo.processInfo.systemUptime - start }
+            if let target, state != .paused, ContinuousClock.now >= nextCheck {
+                if WindowCatalog.isClosed(target) { throw WindowLookupError.missing(target.id) }
+                nextCheck = ContinuousClock.now.advanced(by: .milliseconds(500))
+            }
             if isCountdown && ceil(countdown) != ceil(remaining) { countdown = max(0, remaining) }
         }
         try await checkpoint()
@@ -272,28 +472,35 @@ final class RunEngine: ObservableObject {
         currentPoint = point.id
         detail = stepDetail + " · 正在找图"
         var reason = "未找到可用的匹配位置。"
+        var resizing = false
         repeat {
             try await checkpoint()
             let pause = pauseSequence
             let started = clock.now
-            let preview = try await ImageRecognition.capture(target)
-            let match = try await ImageRecognition.match(matcher, in: preview)
-            try Task.checkCancellation()
-            if pause != pauseSequence { continue }
-            switch match {
-            case .ambiguous:
-                reason = "找到多个相似位置，请缩小搜索范围。"
-            case .missing:
-                reason = "未找到可用的匹配位置。"
-            case .found(let rect):
-                // Captures can be slow. Only reserve the input queue when a current position is available.
-                var matchedPoint = point
-                matchedPoint.x = rect.midX
-                matchedPoint.y = rect.midY
-                if try await sendImageMatch(matchedPoint, target: target, size: preview.logicalSize, mode: mode,
-                                            stepDetail: stepDetail, pause: pause) { return true }
+            do {
+                let preview = try await ImageRecognition.capture(target)
+                let match = try await ImageRecognition.match(matcher, in: preview)
+                try Task.checkCancellation()
                 if pause != pauseSequence { continue }
-                reason = "匹配位置需要重新确认。"
+                resizing = false
+                switch match {
+                case .ambiguous:
+                    reason = "找到多个相似位置，请缩小搜索范围。"
+                case .missing:
+                    reason = "未找到可用的匹配位置。"
+                case .found(let rect):
+                    var matchedPoint = point
+                    matchedPoint.x = rect.midX
+                    matchedPoint.y = rect.midY
+                    if try await sendImageMatch(matchedPoint, target: target, size: preview.logicalSize, mode: mode,
+                                                stepDetail: stepDetail, pause: pause) { return true }
+                    if pause != pauseSequence { continue }
+                    reason = "匹配位置需要重新确认。"
+                }
+            } catch is CaptureSizeChanged {
+                _ = try WindowCatalog.resolve(target)
+                resizing = true
+                reason = "窗口尺寸仍在变化，截图需要重新确认。"
             }
             remaining -= started.duration(to: clock.now)
             if remaining <= .zero { break }
@@ -304,8 +511,9 @@ final class RunEngine: ObservableObject {
         } while remaining > .zero
         try await checkpoint()
         let failure = "找图超时 · " + reason
-        if config.onTimeout == .stop { throw PlanError.message(failure) }
-        note(stepDetail + " · " + failure + " 已跳过此步骤。")
+        if !resizing && config.onTimeout == .stop { throw PlanError.message(failure) }
+        detail = stepDetail + " · " + failure + " 已跳过此步骤。"
+        note(detail)
         return false
     }
 
@@ -318,9 +526,7 @@ final class RunEngine: ObservableObject {
         defer { releaseWindowQueue(queue, reservation: reservation, target: target) }
         try Task.checkCancellation()
         guard pause == pauseSequence, queuedAt.duration(to: .now) < .milliseconds(500) else { return false }
-        let resolved: ResolvedAction
-        do { resolved = try resolve(point: point, target: target, initialSize: size) }
-        catch is WindowSizeChanged { return false }
+        let resolved = try resolve(point: point, target: target, snapshotSize: size)
         detail = stepDetail
         try await send(point, resolved: resolved, mode: mode)
         return true
@@ -356,13 +562,13 @@ final class RunEngine: ObservableObject {
                 if state == .paused { continue }
                 try Task.checkCancellation()
 
-                let resolved = try resolve(point: point, target: target, initialSize: target?.frame.size)
+                let resolved = try resolve(point: point, target: target)
                 if retryUntil != nil { note("已再次确认原目标窗口，继续当前步骤。") }
                 currentPoint = point.id
                 detail = stepDetail
                 try await send(point, resolved: resolved, mode: mode)
                 return
-            } catch where mode != .foreground && ((error as? WindowLookupError)?.canRetry == true || error is WindowSizeChanged) {
+            } catch where mode != .foreground && (error as? WindowLookupError)?.canRetry == true {
                 // Only a preflight lookup can reach this catch. No mouse event has been posted.
                 let now = clock.now
                 if retryUntil == nil {
@@ -407,12 +613,17 @@ final class RunEngine: ObservableObject {
         }
     }
 
-    private func resolve(point: ClickPoint, target: WindowTarget?, initialSize: CGSize?) throws -> ResolvedAction {
-        if let target = target, let size = initialSize {
+    private struct WindowPointOutOfBounds: Error {}
+
+    private func resolve(point: ClickPoint, target: WindowTarget?, snapshotSize: CGSize? = nil) throws -> ResolvedAction {
+        if let target {
             let current = try WindowCatalog.resolve(target)
-            let position = try Coordinates.windowPoint(point.position, frame: current.frame, initialSize: size)
-            let end = try point.drag.map { try Coordinates.windowPoint($0.end, frame: current.frame, initialSize: size) }
-            return (position, end, current)
+            if let snapshotSize, current.frame.size != snapshotSize { throw CaptureSizeChanged() }
+            func global(_ local: CGPoint) throws -> CGPoint {
+                guard Coordinates.contains(local, size: current.frame.size) else { throw WindowPointOutOfBounds() }
+                return CGPoint(x: current.frame.minX + local.x, y: current.frame.minY + local.y)
+            }
+            return (try global(point.position), try point.drag.map { try global($0.end) }, current)
         }
         let displays = WindowCatalog.displayFrames
         guard Coordinates.isOnDisplay(point.position, displays: displays) else {

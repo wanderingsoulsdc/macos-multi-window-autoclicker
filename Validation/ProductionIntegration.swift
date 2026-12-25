@@ -317,23 +317,22 @@ final class IntegrationController: NSObject, NSApplicationDelegate {
             try await wait { !engine.state.busy }
             try require(engine.state == .finished && engine.sent == 4 && actions.count == 4, "窗口移动后仍点中原控件")
 
-            plan.repeatForever = true; plan.points = [try point("standardButton", target: target)]
+            plan.repeatForever = false; plan.points = [try point("standardButton", target: target, count: 4)]
             engine.start(plan: plan, target: target)
             try await wait { engine.sent >= 1 }
             save(["action": "resize"], to: commandURL)
             try await wait { !engine.state.busy }
-            try require(engine.state == .failed && engine.sent == 1 && engine.detail.contains("大小"), "窗口尺寸持续改变会停止，变化后不发送")
+            try require(engine.state == .finished && engine.sent == 4, "窗口尺寸改变时继续发送窗口内的操作")
 
             target = try await spawn()
+            plan.repeatForever = true
             plan.points = [try point("standardButton", target: target)]
             engine.start(plan: plan, target: target)
             try await wait { engine.sent >= 1 }
             save(["action": "close"], to: commandURL)
             try await wait { !engine.state.busy }
-            // macOS can shrink a closing window before removing it from the list;
-            // stopping on that size change is also the required safe outcome.
-            try require(engine.state == .failed && engine.sent == 1 &&
-                        ["关闭", "大小", "当前屏幕"].contains(where: { engine.detail.contains($0) }), "窗口关闭或进入关闭动画后停止")
+            try require(engine.state == .failed &&
+                        ["关闭", "当前屏幕", "进程已结束"].contains(where: { engine.detail.contains($0) }), "窗口关闭后停止")
 
             target = try await spawn()
             var finalPoint = try point("standardButton", target: target)

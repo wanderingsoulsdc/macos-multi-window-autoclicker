@@ -15,8 +15,17 @@ struct WindowTarget: Identifiable, Equatable {
     var label: String { title.isEmpty ? "窗口 \(id)" : title }
     var hint: TargetHint { TargetHint(owner: owner, title: label, bundleID: bundleID) }
 
+    func matchesApplication(of other: WindowTarget) -> Bool {
+        if let bundleID, let otherID = other.bundleID { return bundleID == otherID }
+        return isSameProcess(as: other)
+    }
+
     func isSameWindow(as other: WindowTarget) -> Bool {
-        guard id == other.id, pid == other.pid else { return false }
+        id == other.id && isSameProcess(as: other)
+    }
+
+    private func isSameProcess(as other: WindowTarget) -> Bool {
+        guard pid == other.pid else { return false }
         if let processStart, let otherStart = other.processStart { return processStart == otherStart }
         return launchDate != nil && launchDate == other.launchDate
     }
@@ -76,8 +85,11 @@ enum WindowLookupError: LocalizedError {
     }
 }
 
+struct DragSizeChanged: Error {}
+
 enum WindowCatalog {
-    static func list(includeOwn: Bool = false, includeTitles: Bool = false) -> [WindowTarget] {
+    static func list(includeOwn: Bool = false, includeTitles: Bool = false,
+                     matchingApplication target: WindowTarget? = nil) -> [WindowTarget] {
         guard let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return [] }
         var titles: [pid_t: [(CGRect, String)]] = [:]
         var owners: [pid_t: WindowOwnerStatus] = [:]
@@ -90,6 +102,9 @@ enum WindowCatalog {
                   let frame = CGRect(dictionaryRepresentation: dict as CFDictionary), frame.width >= 60, frame.height >= 40,
                   (row[kCGWindowAlpha as String] as? Double ?? 1) > 0 else { return nil }
             let app = NSRunningApplication(processIdentifier: pid)
+            if let target, pid != target.pid {
+                guard let expected = target.bundleID, app?.bundleIdentifier == expected else { return nil }
+            }
             let owner = owners[pid] ?? WindowOwnerStatus.read(pid)
             owners[pid] = owner
             var title = row[kCGWindowName as String] as? String ?? ""
@@ -128,6 +143,34 @@ enum WindowCatalog {
             guard AXValueGetValue(position as! AXValue, .cgPoint, &point), AXValueGetValue(size as! AXValue, .cgSize, &dimensions) else { return nil }
             return (CGRect(origin: point, size: dimensions), title)
         }
+    }
+
+    // A minimized window still exists. Only a missing ID or a replaced process
+    // allows a task to move to a different window.
+    static func isClosed(_ target: WindowTarget) -> Bool {
+        do {
+            try confirmOwner(of: target, app: NSRunningApplication(processIdentifier: target.pid))
+        } catch WindowLookupError.applicationEnded, WindowLookupError.applicationChanged {
+            return true
+        } catch {
+            return false
+        }
+        guard let rows = CGWindowListCopyWindowInfo(.optionIncludingWindow, target.id) as? [[String: Any]] else {
+            return false
+        }
+        return !rows.contains {
+            $0[kCGWindowNumber as String] as? UInt32 == target.id &&
+            $0[kCGWindowOwnerPID as String] as? Int32 == target.pid
+        }
+    }
+
+    static func replacement(for target: WindowTarget, in windows: [WindowTarget],
+                            excluding existingWindows: [WindowTarget]) -> WindowTarget? {
+        guard !target.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let matches = windows.filter { $0.title == target.title && target.matchesApplication(of: $0) }
+        guard matches.count == 1, let match = matches.first,
+              !existingWindows.contains(where: { $0.isSameWindow(as: match) && !$0.isSameWindow(as: target) }) else { return nil }
+        return match
     }
 
     static func resolve(
@@ -206,7 +249,7 @@ enum WindowCatalog {
         do { current = try resolve(target, confirmInScreenList: false) }
         catch { throw PlanError.message("拖动检查已中止 · \(error.localizedDescription)") }
         guard current.frame.size == target.frame.size else {
-            throw PlanError.message("拖动中目标窗口大小发生变化，已中止。")
+            throw DragSizeChanged()
         }
         guard current.frame.origin == target.frame.origin else {
             throw PlanError.message("拖动中目标窗口位置发生变化，已中止。")

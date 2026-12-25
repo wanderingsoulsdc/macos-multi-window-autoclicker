@@ -1,6 +1,10 @@
 import ClickerCore
 import Foundation
 
+struct CaptureSizeChanged: LocalizedError {
+    var errorDescription: String? { "截取期间目标窗口尺寸变化，请重新找图。" }
+}
+
 enum ImageRecognition {
     static func match(_ matcher: ImageMatcher, in preview: WindowPreview) async throws -> ImageMatch {
         let task = Task.detached(priority: .userInitiated) {
@@ -21,7 +25,7 @@ enum ImageRecognition {
         // The screenshot and current window geometry must agree before pixels can be used as points.
         guard abs(preview.logicalSize.width - current.frame.width) < 1,
               abs(preview.logicalSize.height - current.frame.height) < 1 else {
-            throw PlanError.message("截取期间目标窗口尺寸变化，请重新找图。")
+            throw CaptureSizeChanged()
         }
         return preview
     }

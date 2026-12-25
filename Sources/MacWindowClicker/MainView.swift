@@ -21,6 +21,7 @@ struct MainView: View {
     @AppStorage("workspace.sideProportion") private var sideProportion = 0.56
     @State private var pendingStepDeletion: Set<UUID>?
     @State private var imageEdit: ImageStepEdit?
+    @State private var groupEditor: GroupEditorRequest?
     @State private var showHistory = false
     @State private var inspectorTab = InspectorTab.step
 
@@ -195,13 +196,16 @@ struct MainView: View {
                     .disabled(!model.canEdit || (model.plan.windowCoordinates && model.target == nil))
                 Spacer(minLength: 0)
                 Menu {
-                    Button("添加点击点", systemImage: "cursorarrow.click") { model.cancelDragPlacement(); model.addPoint() }
-                    Button("添加拖动", systemImage: "arrow.right") { model.beginDragPlacement() }
-                    Button("找图并点击…", systemImage: "viewfinder") { editImageStep(nil) }
-                        .disabled(model.target == nil)
+                    Group {
+                        Button("添加点击点", systemImage: "cursorarrow.click") { model.cancelDragPlacement(); model.addPoint() }
+                        Button("添加拖动", systemImage: "arrow.right") { model.beginDragPlacement() }
+                        Button("找图并点击…", systemImage: "viewfinder") { editImageStep(nil) }
+                            .disabled(model.target == nil)
+                    }.disabled(model.plan.points.count >= ClickPlan.maximumSteps)
+                    Button("添加判断条件…", systemImage: "arrow.triangle.branch") { addCondition() }
                 } label: { Image(systemName: "plus") }
                     .fixedSize().help("添加步骤").accessibilityLabel("添加步骤")
-                    .disabled(!model.canEdit || model.plan.points.count >= ClickPlan.maximumSteps)
+                    .disabled(!model.canEdit)
             }.font(.system(size: 11)).controlSize(.small)
             pointList.frame(maxHeight: .infinity)
         }
@@ -236,7 +240,7 @@ struct MainView: View {
 
     private var pointList: some View {
         Group {
-            if model.plan.points.isEmpty {
+            if model.plan.executionBlocks.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "plus.circle.dashed").font(.system(size: 28)).foregroundStyle(.tertiary)
                     Text("还没有步骤").font(.system(size: 13, weight: .medium))
@@ -244,9 +248,18 @@ struct MainView: View {
                         .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                StepList(model: model, engine: engine)
+                StepList(model: model, engine: engine, groupEditor: $groupEditor)
             }
         }
+    }
+
+    private func addCondition() {
+        model.cancelDragPlacement()
+        let selectedIndex = model.plan.points.firstIndex { $0.id == model.selectedPoint }
+        let sibling = selectedIndex.flatMap { index in
+            model.plan.executionBlocks.first { $0.indices.contains(index) }?.id
+        }
+        groupEditor = .insertCondition(UUID(), after: sibling)
     }
 
     private var inspector: some View {
@@ -294,6 +307,45 @@ struct MainView: View {
                 launchSettings
                 RoundIntervalSettings(interval: $model.plan.roundInterval,
                                       totalRounds: model.plan.repeatForever ? nil : model.plan.rounds)
+                if model.plan.windowCoordinates {
+                    Divider()
+                    Toggle("窗口关闭后自动重连", isOn: Binding(
+                        get: { model.plan.reconnectSeconds != nil },
+                        set: { enabled in
+                            model.plan.reconnectSeconds = enabled ? ClickPlan.defaultReconnectSeconds : nil
+                            if !enabled { model.plan.reconnectDelaySeconds = nil }
+                        }
+                    )).font(.caption)
+                    if model.plan.reconnectSeconds != nil {
+                        HStack {
+                            Text("最多等待")
+                            Spacer()
+                            TextField("等待秒数", value: Binding(
+                                get: { model.plan.reconnectSeconds ?? ClickPlan.defaultReconnectSeconds },
+                                set: { model.plan.reconnectSeconds = $0 }
+                            ), format: .number.grouping(.never)).frame(width: 64)
+                            Text("秒")
+                        }.font(.caption)
+                        if let seconds = model.plan.reconnectSeconds, !ClickPlan.reconnectRange.contains(seconds) {
+                            Text("请输入 1～3600 秒。").font(.caption).foregroundStyle(palette.danger)
+                        }
+                        HStack {
+                            Text("重连后等待")
+                            Spacer()
+                            TextField("重连后等待秒数", value: Binding(
+                                get: { model.plan.reconnectDelaySeconds ?? 0 },
+                                set: { model.plan.reconnectDelaySeconds = $0 }
+                            ), format: .number.grouping(.never)).frame(width: 64)
+                            Text("秒")
+                        }.font(.caption)
+                        if !ClickPlan.reconnectDelayRange.contains(model.plan.reconnectDelaySeconds ?? 0) {
+                            Text("请输入 0～3600 秒。").font(.caption).foregroundStyle(palette.danger)
+                        }
+                        Text("重连同一应用中唯一的同名窗口。等待结束后从第 1 轮开头执行，设为 0 秒则立即执行。")
+                            .font(.caption).foregroundStyle(palette.muted).fixedSize(horizontal: false, vertical: true)
+
+                    }
+                }
             }
             .textFieldStyle(.roundedBorder).disabled(!model.canEdit)
             Rectangle().fill(palette.line).frame(height: 1)
@@ -362,6 +414,7 @@ struct PointRow: View {
     @Binding var drag: StepListDrag?
     let canReorder: Bool
     let createGroup: (() -> Void)?
+    let createCondition: (() -> Void)?
     let endDrag: (CGPoint) -> Void
     @Environment(\.colorScheme) private var scheme
 
@@ -412,9 +465,17 @@ struct PointRow: View {
     @ViewBuilder private var stepActions: some View {
         if let createGroup {
             Button("创建循环组…", systemImage: "repeat", action: createGroup).disabled(!model.canEdit)
-            Divider()
         }
+        if let createCondition {
+            Button("添加判断条件…", systemImage: "arrow.triangle.branch", action: createCondition).disabled(!model.canEdit)
+        }
+        if createGroup != nil || createCondition != nil { Divider() }
         StepCopyActions(model: model, id: point.id)
+        Divider()
+        Button("删除此步骤", systemImage: "trash", role: .destructive) {
+            model.removePoint(point.id)
+        }
+        .disabled(!model.canEdit)
     }
 
     private func coordinateText(_ position: CGPoint) -> String {
@@ -434,7 +495,7 @@ private struct StepCopyActions: View {
     }
 }
 
-private struct RoundIntervalSettings: View {
+struct RoundIntervalSettings: View {
     private enum Mode: String, CaseIterable {
         case none = "不等待"
         case fixed = "固定秒数"

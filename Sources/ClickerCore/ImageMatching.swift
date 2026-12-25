@@ -9,7 +9,7 @@ public enum ImageClickTimeout: String, Codable, CaseIterable, Sendable {
 
 public struct ImageClick: Codable, Equatable, Sendable {
     public static let sampleDimensions = 12...160
-    public static let similarityRange = 0.90...0.99
+    public static let similarityRange = 0.85...0.99
     public static let timeoutRange = 0.0...60.0
     public static let planByteLimit = 1_000_000
     public static let workspaceByteLimit = 10_000_000
@@ -42,7 +42,9 @@ public struct ImageClick: Codable, Equatable, Sendable {
             }
         }
         guard Self.similarityRange.contains(similarity), Self.timeoutRange.contains(timeout) else {
-            throw PlanError.message("相似度应为 90%～99%，找图等待应为 0～60 秒。")
+            let minimum = Self.similarityRange.lowerBound.formatted(.percent)
+            let maximum = Self.similarityRange.upperBound.formatted(.percent)
+            throw PlanError.message("相似度应为 \(minimum)～\(maximum)，找图等待应为 0～60 秒。")
         }
     }
 }

@@ -22,6 +22,9 @@ final class WorkspaceModel: ObservableObject {
     @Published private(set) var dragPlacement: DragPlacement?
     @Published private(set) var accessibility = AXIsProcessTrusted()
     @Published private(set) var eventAccess = CGPreflightPostEventAccess()
+    @Published var maximumLoopDepth: Int {
+        didSet { UserDefaults.standard.set(maximumLoopDepth, forKey: "workspace.maximumLoopDepth") }
+    }
     @Published private(set) var saveLabel = "自动保存"
     var activeSession: WindowSession { sessions.first { $0.id == selectedSessionID } ?? sessions[0] }
     var plan: ClickPlan { get { activeSession.plan } set { activeSession.plan = newValue } }
@@ -45,6 +48,9 @@ final class WorkspaceModel: ObservableObject {
     private let store: WorkspaceStore
 
     init() {
+        let savedDepth = UserDefaults.standard.object(forKey: "workspace.maximumLoopDepth") as? Int
+        maximumLoopDepth = savedDepth.flatMap { LoopGroup.nestingDepthRange.contains($0) ? $0 : nil }
+            ?? LoopGroup.defaultNestingDepth
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
             .appendingPathComponent("MacWindowClicker", isDirectory: true)
         store = WorkspaceStore(url: base.appendingPathComponent("workspace.json"), legacyURL: base.appendingPathComponent("session.json"))
@@ -71,6 +77,16 @@ final class WorkspaceModel: ObservableObject {
     private func observeSessions() {
         subscriptions.removeAll()
         for session in sessions {
+            session.engine.onReconnect = { [weak self, weak session] window in
+                guard let self, let session, self.sessions.contains(where: { $0 === session }),
+                      !self.sessions.contains(where: { $0 !== session && $0.target?.isSameWindow(as: window) == true })
+                else { return false }
+                session.target = window
+                session.preview = nil
+                session.plan.targetHint = window.hint
+                self.refreshWindows()
+                return true
+            }
             session.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }.store(in: &subscriptions)
             session.engine.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }.store(in: &subscriptions)
             session.$plan.dropFirst().sink { [weak self] _ in self?.changes.send() }.store(in: &subscriptions)
@@ -181,7 +197,7 @@ final class WorkspaceModel: ObservableObject {
         guard canEdit else { return }
         target = window; preview = nil
         plan.windowCoordinates = window != nil; plan.targetHint = window?.hint
-        if window == nil { plan.mode = .foreground }
+        if window == nil { plan.mode = .foreground; plan.reconnectSeconds = nil }
         else if plan.points.isEmpty && plan.mode == .foreground { plan.mode = .background }
         selectedPoint = plan.points.first?.id; changes.send()
     }
@@ -198,12 +214,18 @@ final class WorkspaceModel: ObservableObject {
         var blank = ClickPlan(); blank.windowCoordinates = true; blank.mode = .background
         if appendSession(blank) { allowAutosave = true; changes.send() }
     }
-    func addPoint(at position: CGPoint? = nil) {
+    func addPoint(at position: CGPoint? = nil, in conditionID: UUID? = nil, otherwise: Bool = false) {
         guard canEdit, plan.points.count < ClickPlan.maximumSteps else { return }
         let fallback = plan.windowCoordinates ? CGPoint(x: canvasFrame.midX, y: canvasFrame.midY) : CGPoint(x: CGDisplayBounds(CGMainDisplayID()).midX, y: CGDisplayBounds(CGMainDisplayID()).midY)
         let p = position ?? fallback
         let point = ClickPoint(name: "点击点 \(plan.points.count + 1)", x: floor(p.x), y: floor(p.y))
-        plan.points.append(point); selectedPoint = point.id
+        if let conditionID {
+            do { try plan.appendStep(point, in: conditionID, otherwise: otherwise) }
+            catch { message = error.localizedDescription; return }
+        } else {
+            plan.points.append(point)
+        }
+        selectedPoint = point.id
     }
     func beginDragPlacement() {
         guard canEdit, plan.points.count < ClickPlan.maximumSteps else { return }
@@ -294,30 +316,52 @@ final class WorkspaceModel: ObservableObject {
     }
     func movePoint(_ id: UUID, by offset: Int) {
         guard canEdit else { return }
-        let siblings: [UUID]
-        if let groupID = plan.points.first(where: { $0.id == id })?.groupID {
-            siblings = plan.points.filter { $0.groupID == groupID }.map(\.id)
-        } else { siblings = plan.executionBlocks.map(\.id) }
+        let siblings = plan.siblingIDs(for: id)
         guard let index = siblings.firstIndex(of: id), siblings.indices.contains(index + offset) else { return }
         movePoint(id, relativeTo: siblings[index + offset], placement: offset < 0 ? .before : .after)
     }
     func movePoint(_ id: UUID, relativeTo otherID: UUID, placement: ClickPlan.MovePlacement) {
         guard canEdit else { return }
         var updated = plan
-        guard updated.moveStep(id, relativeTo: otherID, placement: placement) else { return }
+        guard updated.moveStep(id, relativeTo: otherID, placement: placement, maximumDepth: maximumLoopDepth) else { return }
         plan = updated
         if updated.points.contains(where: { $0.id == id }) { selectedPoint = id }
     }
-    func createGroup(start: UUID, end: UUID, name: String, rounds: Int) throws {
+    func createGroup(start: UUID, end: UUID, name: String, rounds: Int, roundInterval: RoundInterval?,
+                     condition: ExecutionCondition? = nil, hasOtherwise: Bool = false) throws {
         guard canEdit else { throw PlanError.message("请在任务停止后编辑循环组。") }
-        try plan.createGroup(start: start, end: end, name: name, rounds: rounds)
+        var updated = plan
+        try updated.createGroup(start: start, end: end, name: name, rounds: rounds,
+                                maximumDepth: maximumLoopDepth, roundInterval: roundInterval, condition: condition, hasOtherwise: hasOtherwise)
+        try checkImageCapacity(replacingActivePlanWith: updated)
+        plan = updated
     }
-    func editGroup(_ id: UUID, name: String, rounds: Int) throws {
+    func editGroup(_ id: UUID, name: String, rounds: Int, roundInterval: RoundInterval?) throws {
         guard canEdit else { throw PlanError.message("请在任务停止后编辑循环组。") }
-        try plan.editGroup(id, name: name, rounds: rounds)
+        try plan.editGroup(id, name: name, rounds: rounds, roundInterval: roundInterval)
+    }
+    func editCondition(_ id: UUID, name: String, condition: ExecutionCondition, hasOtherwise: Bool) throws {
+        guard canEdit else { throw PlanError.message("请在任务停止后编辑判断条件。") }
+        var updated = plan
+        try updated.editCondition(id, name: name, condition: condition, hasOtherwise: hasOtherwise)
+        try checkImageCapacity(replacingActivePlanWith: updated)
+        plan = updated
+    }
+    func addCondition(after sibling: UUID?, name: String, condition: ExecutionCondition, hasOtherwise: Bool) throws {
+        guard canEdit else { throw PlanError.message("请在任务停止后添加判断条件。") }
+        var updated = plan
+        try updated.addCondition(after: sibling, name: name, condition: condition,
+                                 hasOtherwise: hasOtherwise, maximumDepth: maximumLoopDepth)
+        try checkImageCapacity(replacingActivePlanWith: updated)
+        plan = updated
     }
     func ungroup(_ id: UUID) {
-        if canEdit { plan.ungroup(id) }
+        guard canEdit else { return }
+        if let block = plan.executionBlock(for: id), !block.otherwiseChildren.isEmpty {
+            message = "请先把否则分支中的项目移出，再移除判断条件。"
+            return
+        }
+        plan.ungroup(id)
     }
     func duplicate(_ ids: Set<UUID>, placement: ClickPlan.DuplicatePlacement) {
         guard canEdit else { return }
@@ -395,8 +439,10 @@ final class WorkspaceModel: ObservableObject {
         guard canEdit, let id = selectedPoint, var point = plan.points.first(where: { $0.id == id }) else { return }
         guard hotkeys.stopAvailable else { message = "紧急停止快捷键不可用，请重新打开应用。"; return }
         var test = plan
-        point.count = 1; point.enabled = true; point.groupID = nil
-        test.points = [point]; test.rounds = 1; test.repeatForever = false
+        test.reconnectSeconds = nil
+        point.count = 1; point.enabled = true
+        test.keepOnlyStep(point)
+        test.rounds = 1; test.repeatForever = false
         if test.startMode == .scheduled {
             test.startDelay = test.mode == .foreground ? 3 : 0
             test.startMode = test.mode == .foreground ? .countdown : .immediate
@@ -417,6 +463,7 @@ final class WorkspaceModel: ObservableObject {
             if appendSession(loaded) { allowAutosave = true; changes.send() }
         } catch { message = "导入失败：" + error.localizedDescription }
     }
+
     func exportPlan() {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.json]; panel.nameFieldStringValue = "点击方案.json"

@@ -54,6 +54,7 @@ public struct ClickPoint: Codable, Identifiable, Equatable {
     public var drag: DragMotion?
     public var imageClick: ImageClick?
     public var groupID: UUID?
+    public var inOtherwise: Bool?
     public init(id: UUID = UUID(), name: String = "", x: Double = 0, y: Double = 0,
                 count: Int = 1, interval: Double = 0.5, enabled: Bool = true, drag: DragMotion? = nil,
                 imageClick: ImageClick? = nil) {
@@ -135,15 +136,13 @@ public struct ClickPlan: Codable, Equatable {
     public var targetHint: TargetHint?
     public var points: [ClickPoint] = [] {
         didSet {
-            let usedGroups = Set(points.compactMap(\.groupID))
-            if let groupSettings {
-                let remaining = groupSettings.filter { usedGroups.contains($0.id) }
-                if remaining.count != groupSettings.count { self.groupSettings = remaining.isEmpty ? nil : remaining }
-            }
+            pruneEmptyGroups()
+            updateExecutionOrder()
             updateFormatVersion()
         }
     }
     public internal(set) var groupSettings: [LoopGroup]?
+    var executionOrder: [UUID]?
     public var mode: ClickMode = .foreground
     public var rounds = 1
     public var repeatForever = false
@@ -151,6 +150,11 @@ public struct ClickPlan: Codable, Equatable {
     // Optional so existing workspace and exported plans still decode.
     public var startModeOverride: StartMode?
     public var scheduledStart: Date?
+    public static let defaultReconnectSeconds = 30
+    public static let reconnectRange = 1...3600
+    public var reconnectSeconds: Int?
+    public static let reconnectDelayRange = 0...3600
+    public var reconnectDelaySeconds: Int?
     public var roundInterval: RoundInterval? {
         didSet { updateFormatVersion() }
     }
@@ -162,17 +166,37 @@ public struct ClickPlan: Codable, Equatable {
     public var activePoints: [ClickPoint] { points.filter(\.enabled) }
     public var includesDrag: Bool { points.contains { $0.drag != nil } }
     public var includesImageClick: Bool { points.contains { $0.imageClick != nil } }
-    public var imageSampleBytes: Int { points.reduce(0) { $0 + ($1.imageClick?.pixels.count ?? 0) } }
+    public var conditions: [ExecutionCondition] { (groupSettings ?? []).compactMap(\.condition) }
+    public var imageSampleBytes: Int {
+        let conditionBytes = conditions.reduce(0) { $0 + ($1.imageSample?.pixels.count ?? 0) }
+        return points.reduce(conditionBytes) { $0 + ($1.imageClick?.pixels.count ?? 0) }
+    }
 
-    private mutating func updateFormatVersion() {
-        guard (1...6).contains(version) else { return }
-        if let roundInterval { version = roundInterval.everyRounds == 1 ? 5 : 6 }
+    private var hasNestedGroups: Bool { groupSettings?.contains { $0.parentID != nil } == true }
+    private var hasGroupIntervals: Bool { groupSettings?.contains { $0.roundInterval != nil } == true }
+
+    mutating func updateFormatVersion() {
+        guard (1...11).contains(version) else { return }
+        if executionOrder != nil || groupSettings?.contains(where: { $0.hasOtherwise == true }) == true { version = 11 }
+        else if !conditions.isEmpty { version = 10 }
+        else if hasGroupIntervals { version = 8 }
+        else if hasNestedGroups { version = 7 }
+        else if let roundInterval { version = roundInterval.everyRounds == 1 ? 5 : 6 }
         else if includesImageClick { version = 4 }
         else { version = points.contains { $0.groupID != nil } ? 3 : (includesDrag ? 2 : 1) }
     }
 
     public enum DuplicatePlacement { case belowEach, bottom }
-    public enum MovePlacement { case before, after, inside }
+    public enum MovePlacement { case before, after, inside, otherwise }
+
+    public mutating func keepOnlyStep(_ original: ClickPoint) {
+        var point = original
+        point.groupID = nil
+        point.inOtherwise = nil
+        groupSettings = nil
+        executionOrder = nil
+        points = [point]
+    }
 
     /// Copy a snapshot of the requested steps in execution order.
     @discardableResult
@@ -183,12 +207,16 @@ public struct ClickPlan: Codable, Equatable {
             var copy = original
             copy.id = UUID()
             copy.name = original.displayName(at: index) + " 副本"
-            if placement == .bottom { copy.groupID = nil }
+            if placement == .bottom { copy.groupID = nil; copy.inOtherwise = nil }
             return copy
         }
         switch placement {
         case .belowEach:
             let insertions = Dictionary(uniqueKeysWithValues: zip(originals.map { $0.element.id }, copies))
+            executionOrder = executionOrder?.flatMap { id in
+                if let copy = insertions[id] { return [id, copy.id] }
+                return [id]
+            }
             points = points.flatMap { original in
                 if let copy = insertions[original.id] { return [original, copy] }
                 return [original]
@@ -199,52 +227,26 @@ public struct ClickPlan: Codable, Equatable {
         return copies.first?.id
     }
 
-    @discardableResult
-    public mutating func moveStep(_ id: UUID, relativeTo otherID: UUID, placement: MovePlacement) -> Bool {
-        guard id != otherID, let source = moveRange(for: id), let target = moveRange(for: otherID) else { return false }
-        let movingStep = points[source.range.lowerBound].id == id
-        let newParent: UUID?
-        if placement == .inside {
-            guard movingStep, points[target.range.lowerBound].id != otherID else { return false }
-            newParent = otherID
-        } else {
-            guard movingStep || target.parent == nil else { return false }
-            newParent = target.parent
-        }
-        let boundary = placement == .before ? target.range.lowerBound : target.range.upperBound
-        let destination = boundary - (source.range.lowerBound < boundary ? source.range.count : 0)
-        guard source.range.lowerBound != destination || source.parent != newParent else { return false }
-        var reordered = points
-        var steps = Array(reordered[source.range])
-        if movingStep { steps[0].groupID = newParent }
-        reordered.removeSubrange(source.range)
-        reordered.insert(contentsOf: steps, at: destination)
-        points = reordered
-        return true
-    }
     public var clicksPerRound: Int {
-        executionBlocks.reduce(0) { partial, block in
-            let once = points[block.indices].filter(\.enabled).reduce(0) { count, point in
-                let sum = count.addingReportingOverflow(max(0, point.count))
-                return sum.overflow ? Int.max : sum.partialValue
-            }
-            let repeated = once.multipliedReportingOverflow(by: max(0, block.group?.rounds ?? 1))
-            if repeated.overflow { return Int.max }
-            let sum = partial.addingReportingOverflow(repeated.partialValue)
+        executionBlocks.reduce(0) { count, block in
+            let sum = count.addingReportingOverflow(block.countOperations(in: points))
             return sum.overflow ? Int.max : sum.partialValue
         }
     }
     public var totalClicks: Int? {
-        guard !repeatForever else { return nil }
+        guard !repeatForever, conditions.isEmpty else { return nil }
         let product = clicksPerRound.multipliedReportingOverflow(by: max(0, rounds))
         return product.overflow ? Int.max : product.partialValue
     }
 
     public func validate() throws {
         let hasGroups = points.contains { $0.groupID != nil } || !(groupSettings ?? []).isEmpty
-        guard (1...6).contains(version), version >= 2 || !includesDrag, version >= 3 || !hasGroups,
+        let hasBranches = executionOrder != nil || groupSettings?.contains(where: { $0.hasOtherwise == true || $0.inOtherwise == true }) == true
+            || points.contains(where: { $0.inOtherwise == true })
+        guard (1...11).contains(version), version >= 11 || !hasBranches, version >= 10 || conditions.isEmpty, version >= 8 || !hasGroupIntervals, version >= 7 || !hasNestedGroups,
+              version >= 2 || !includesDrag, version >= 3 || !hasGroups,
               version >= 4 || !includesImageClick, version >= 5 || roundInterval == nil,
-              version == 6 || (roundInterval?.everyRounds ?? 1) == 1 else {
+              version >= 6 || (roundInterval?.everyRounds ?? 1) == 1 else {
             throw PlanError.message("这个方案的文件版本暂不支持。")
         }
         guard points.count <= Self.maximumSteps else { throw PlanError.message("一个方案最多包含 \(Self.maximumSteps) 个步骤。") }
@@ -252,8 +254,19 @@ public struct ClickPlan: Codable, Equatable {
             throw PlanError.message("此方案的样图总量已达上限，请减少样图数量或缩小框选范围。")
         }
         guard Set(points.map(\.id)).count == points.count else { throw PlanError.message("方案中有重复的步骤标识。") }
+        guard windowCoordinates || !conditions.contains(where: \.requiresWindow) else {
+            throw PlanError.message("窗口尺寸和图片条件需要绑定窗口。")
+        }
         try validateGroups()
         try roundInterval?.validate()
+        if let reconnectDelaySeconds, !Self.reconnectDelayRange.contains(reconnectDelaySeconds) {
+            throw PlanError.message("重连后等待时间应为 0～3600 秒。")
+        }
+        if let reconnectSeconds {
+            guard windowCoordinates, Self.reconnectRange.contains(reconnectSeconds) else {
+                throw PlanError.message("自动重连需要绑定窗口，等待时间应为 1～3600 秒。")
+            }
+        }
         guard (1...999_999).contains(rounds), startDelay.isFinite, (0...86_400).contains(startDelay) else {
             throw PlanError.message("轮数应为 1～999999，倒计时应为 0～86400 秒。")
         }
@@ -290,7 +303,7 @@ public struct ClickPlan: Codable, Equatable {
 
     public func validateForRun() throws {
         try validate()
-        guard !activePoints.isEmpty else { throw PlanError.message("请先添加并启用至少一个步骤。") }
+        guard !runnableBlocks.isEmpty else { throw PlanError.message("请先添加并启用至少一个步骤。") }
     }
 
     public func delayAfterRound(_ round: Int) throws -> Double {

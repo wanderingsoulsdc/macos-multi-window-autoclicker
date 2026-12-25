@@ -19,7 +19,7 @@ struct WorkbenchPalette {
     func status(_ state: RunState) -> Color {
         switch state {
         case .running, .finished: return accent
-        case .paused, .countdown, .waiting, .scheduled, .stopping: return waiting
+        case .paused, .countdown, .waiting, .scheduled, .reconnecting, .stopping: return waiting
         case .failed, .stopped: return danger
         case .idle: return muted
         }

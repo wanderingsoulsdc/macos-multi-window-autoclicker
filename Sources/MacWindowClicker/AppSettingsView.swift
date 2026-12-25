@@ -1,5 +1,6 @@
 import ApplicationServices
 import Combine
+import ClickerCore
 import SwiftUI
 
 struct AppSettingsView: View {
@@ -54,6 +55,20 @@ struct AppSettingsView: View {
                     .font(.caption).foregroundStyle(palette.muted)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 5)
             }
+            .padding(14)
+            .background(palette.lifted, in: RoundedRectangle(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(palette.line).allowsHitTesting(false))
+            VStack(alignment: .leading, spacing: 8) {
+                Text("循环组").font(.headline)
+                Picker("最大嵌套层数", selection: $model.maximumLoopDepth) {
+                    ForEach(LoopGroup.nestingDepthRange, id: \.self) { level in
+                        Text("\(level) 层").tag(level)
+                    }
+                }.fixedSize()
+                Text("最外层算第 1 层。调低上限后，已有循环组仍按原方案执行。")
+                    .font(.caption).foregroundStyle(palette.muted)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(14)
             .background(palette.lifted, in: RoundedRectangle(cornerRadius: 9))
             .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(palette.line).allowsHitTesting(false))

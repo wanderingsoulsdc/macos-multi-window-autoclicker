@@ -9,6 +9,7 @@ struct ImageClickEditor: View {
 
     let target: WindowTarget
     let initialPreview: WindowPreview?
+    let forCondition: Bool
     let onSave: (ImageClick) throws -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -19,6 +20,7 @@ struct ImageClickEditor: View {
     @State private var selection = Selection.sample
     @State private var selectionRect: CGRect?
     @State private var drawnSample: CGRect?
+    @State private var previewZoom: Double = 0
     @State private var matchRect: CGRect?
     @State private var similarity = 94.0
     @State private var timeout = 5.0
@@ -27,9 +29,10 @@ struct ImageClickEditor: View {
     @State private var feedback = ""
     @State private var operation: Task<Void, Never>?
 
-    init(target: WindowTarget, initialPreview: WindowPreview?, existing: ImageClick?, onSave: @escaping (ImageClick) throws -> Void) {
+    init(target: WindowTarget, initialPreview: WindowPreview?, existing: ImageClick?, forCondition: Bool = false, onSave: @escaping (ImageClick) throws -> Void) {
         self.target = target
         self.initialPreview = initialPreview
+        self.forCondition = forCondition
         self.onSave = onSave
         _config = State(initialValue: existing)
         _similarity = State(initialValue: (existing?.similarity ?? 0.94) * 100)
@@ -41,7 +44,7 @@ struct ImageClickEditor: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("找图并点击").font(.headline)
+                    Text(forCondition ? "找到图片条件" : "找图并点击").font(.headline)
                     Text(target.label).font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -53,7 +56,7 @@ struct ImageClickEditor: View {
                     Picker("框选内容", selection: $selection) {
                         ForEach(Selection.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                     }.pickerStyle(.segmented).labelsHidden().disabled(working)
-                    Text(selection == .sample ? "拖出方框，圈住要找的按钮或图标。" : "拖出方框，限定在哪一块区域找图。")
+                    Text(selection == .sample ? "拖动截图框选按钮或图标，放大后可滚动查看。" : "拖动截图限定搜索范围，放大后可滚动查看。")
                         .font(.caption).foregroundStyle(.secondary)
                     sampleThumbnail
                     if config?.searchArea != nil {
@@ -66,17 +69,21 @@ struct ImageClickEditor: View {
                     }
                     Divider()
                     VStack(alignment: .leading, spacing: 6) {
+                        let range = ImageClick.similarityRange
                         Text("最低相似度 \(similarity.formatted(.number.precision(.fractionLength(0))))%").font(.caption)
-                        Slider(value: $similarity, in: 90...99, step: 1).accessibilityLabel("最低相似度")
+                        Slider(value: $similarity, in: (range.lowerBound * 100)...(range.upperBound * 100), step: 1)
+                            .accessibilityLabel("最低相似度")
                     }
                     HStack {
                         Text("最多等").font(.caption)
                         TextField("等待秒数", value: $timeout, format: .number).frame(width: 55)
                         Text("秒").font(.caption)
                     }
-                    Picker("超时后", selection: $onTimeout) {
-                        ForEach(ImageClickTimeout.allCases, id: \.self) { Text($0.title).tag($0) }
-                    }.font(.caption)
+                    if !forCondition {
+                        Picker("超时后", selection: $onTimeout) {
+                            ForEach(ImageClickTimeout.allCases, id: \.self) { Text($0.title).tag($0) }
+                        }.font(.caption)
+                    }
                     Spacer(minLength: 3)
                 }.frame(width: 205)
             }
@@ -88,7 +95,7 @@ struct ImageClickEditor: View {
                 if working { ProgressView().controlSize(.small) }
                 Spacer()
                 Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("保存步骤") { save() }.keyboardShortcut(.defaultAction).disabled(config == nil || working)
+                Button(forCondition ? "使用样图" : "保存步骤") { save() }.keyboardShortcut(.defaultAction).disabled(config == nil || working)
             }
         }.padding(18).frame(width: 760, height: 560)
             .background(palette.paper)
@@ -119,38 +126,93 @@ struct ImageClickEditor: View {
     }
 
     private var previewPanel: some View {
-        GeometryReader { geometry in
-            ZStack {
-                RoundedRectangle(cornerRadius: 8).fill(palette.canvas)
-                if let preview {
-                    let transform = CanvasTransform(bounds: CGRect(origin: .zero, size: preview.logicalSize), viewport: geometry.size)
-                    ZStack(alignment: .topLeading) {
-                        Image(decorative: preview.image, scale: 1).resizable()
-                            .frame(width: transform.size.width, height: transform.size.height)
-                        if let search = config?.searchArea {
-                            outline(CGRect(x: search.minX * preview.logicalSize.width, y: search.minY * preview.logicalSize.height,
-                                           width: search.width * preview.logicalSize.width, height: search.height * preview.logicalSize.height),
-                                    transform: transform, color: .blue)
+        Group {
+            if let preview {
+                GeometryReader { geometry in
+                    let toolbarHeight: CGFloat = 22
+                    let spacing: CGFloat = 7
+                    let viewport = CGSize(width: geometry.size.width, height: max(0, geometry.size.height - toolbarHeight - spacing))
+                    let bounds = CGRect(origin: .zero, size: preview.logicalSize)
+                    let fit = CanvasTransform(bounds: bounds, viewport: viewport)
+                    let transform = CanvasTransform(bounds: bounds, viewport: viewport, zoom: previewZoom)
+
+                    VStack(spacing: spacing) {
+                        zoomControls(fit: Double(fit.scale), scale: Double(transform.scale))
+                            .frame(height: toolbarHeight)
+                        ScrollView([.horizontal, .vertical]) {
+                            selectionCanvas(preview, transform: transform)
+                                .padding(12)
+                                .frame(minWidth: viewport.width, minHeight: viewport.height)
                         }
-                        if let drawnSample { outline(drawnSample, transform: transform, color: .accentColor) }
-                        if let selectionRect { outline(selectionRect, transform: transform, color: .orange) }
-                        if let matchRect { outline(matchRect, transform: transform, color: .green) }
+                        .frame(width: viewport.width, height: viewport.height)
+                        .background(palette.canvas, in: RoundedRectangle(cornerRadius: 8))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .accessibilityIdentifier("imageSelectionViewport")
                     }
-                    .frame(width: transform.size.width, height: transform.size.height)
-                    .contentShape(Rectangle())
-                    .gesture(DragGesture(minimumDistance: 4).onChanged { drag in
-                        guard !working else { return }
-                        selectionRect = rectangle(drag, transform: transform)
-                    }.onEnded { drag in
-                        guard !working else { return }
-                        selectionRect = nil
-                        applySelection(rectangle(drag, transform: transform), preview: preview)
-                    })
-                } else {
-                    Text(working ? "正在截取窗口…" : "暂无窗口截图").foregroundStyle(.secondary)
                 }
-            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                Text(working ? "正在截取窗口…" : "暂无窗口截图")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(palette.canvas, in: RoundedRectangle(cornerRadius: 8))
+            }
         }
+    }
+
+    private func zoomControls(fit: Double, scale: Double) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                let smaller = scale / 1.5
+                previewZoom = smaller <= fit ? 0 : smaller
+            } label: { Image(systemName: "minus.magnifyingglass") }
+                .accessibilityLabel("缩小截图")
+                .help("缩小截图")
+                .disabled(scale <= fit)
+            Text(scale.formatted(.percent.precision(.fractionLength(0))))
+                .font(.caption.monospacedDigit())
+                .frame(minWidth: 40)
+                .accessibilityLabel("截图缩放比例")
+            Button { previewZoom = min(8, scale * 1.5) } label: {
+                Image(systemName: "plus.magnifyingglass")
+            }
+            .accessibilityLabel("放大截图")
+            .help("放大截图")
+            .disabled(scale >= 8)
+            Spacer(minLength: 4)
+            Button("100%") { previewZoom = 1 }
+                .help("按窗口的原始点尺寸显示")
+            Button("完整显示") { previewZoom = 0 }
+                .help("显示整张截图")
+        }
+        .controlSize(.small)
+        .buttonStyle(.borderless)
+    }
+
+    private func selectionCanvas(_ preview: WindowPreview, transform: CanvasTransform) -> some View {
+        ZStack(alignment: .topLeading) {
+            Image(decorative: preview.image, scale: 1).resizable()
+                .interpolation(.high)
+                .frame(width: transform.size.width, height: transform.size.height)
+            if let search = config?.searchArea {
+                outline(CGRect(x: search.minX * preview.logicalSize.width, y: search.minY * preview.logicalSize.height,
+                               width: search.width * preview.logicalSize.width, height: search.height * preview.logicalSize.height),
+                        transform: transform, color: .blue)
+            }
+            if let drawnSample { outline(drawnSample, transform: transform, color: .accentColor) }
+            if let selectionRect { outline(selectionRect, transform: transform, color: .orange) }
+            if let matchRect { outline(matchRect, transform: transform, color: .green) }
+        }
+        .frame(width: transform.size.width, height: transform.size.height)
+        .contentShape(Rectangle())
+        .clipped()
+        .gesture(DragGesture(minimumDistance: 4, coordinateSpace: .local).onChanged { drag in
+            guard !working else { return }
+            selectionRect = rectangle(drag, transform: transform)
+        }.onEnded { drag in
+            selectionRect = nil
+            guard !working else { return }
+            applySelection(rectangle(drag, transform: transform), preview: preview)
+        })
     }
 
     private func outline(_ rect: CGRect, transform: CanvasTransform, color: Color) -> some View {
@@ -218,7 +280,7 @@ struct ImageClickEditor: View {
                     switch try await ImageRecognition.match(matcher, in: captured) {
                     case .found(let rect):
                         matchRect = rect
-                        feedback = "找到图案。绿色标记内的中心就是点击位置。"
+                        feedback = forCondition ? "找到图案，图片条件成立。" : "找到图案。绿色标记内的中心就是点击位置。"
                     case .missing:
                         feedback = "未找到匹配图案。请检查样图和搜索范围。"
                     case .ambiguous:

@@ -53,6 +53,7 @@ final class ImageMatchingTests: XCTestCase {
         var plan = ClickPlan()
         plan.windowCoordinates = true
         var image = try sample()
+        image.similarity = 0.85
         image.timeout = 1.5
         image.onTimeout = .skip
         let step = ClickPoint(imageClick: image)
@@ -73,6 +74,9 @@ final class ImageMatchingTests: XCTestCase {
         let empty = try raster(placing: [])
         XCTAssertThrowsError(try ImageMatcher(empty.sample(in: CGRect(x: 10, y: 10, width: 30, height: 22))))
         var image = try sample()
+        image.similarity = 0.84
+        XCTAssertThrowsError(try image.validate())
+        image.similarity = 0.94
         image.searchArea = CGRect(x: 0.8, y: 0, width: 0.5, height: 0.5)
         XCTAssertThrowsError(try image.validate())
     }
